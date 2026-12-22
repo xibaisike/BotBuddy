@@ -1,7 +1,6 @@
-/** Tests for scripts/dsh-superagent using a temporary checkout path with spaces and stubbed ps, tmux, and dsh binaries. */
+/** Tests for scripts/dsh-superagent using a temporary checkout path with spaces and stubbed ps and dsh binaries. */
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync }
-  from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -24,6 +23,12 @@ const service = (pid: number, profile = 'superagent') => `${pid} node node /opt/
 /** Write active process lines (`pid ucomm args`) for the fake ps binary. Entries prefixed with `after:<pid> ` appear only after that PID exits. */
 const processes = (...lines: string[]) => writeFileSync(join(root, 'ps.txt'), lines.map(line => `${line}\n`).join(''))
 const started = (...lines: string[]) => writeFileSync(join(root, 'ps-started.txt'), lines.map(line => `${line}\n`).join(''))
+/** Read the PIDs the fake dsh recorded, so afterEach can kill the services it spawned. */
+const spawnedPids = () => {
+  const file = join(root, 'spawned-pids.txt')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(Number)
+}
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'service script '))
   mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'bin'))
@@ -36,15 +41,18 @@ while IFS= read -r line; do
   pid=\${line%% *}; kill -0 "$pid" 2>/dev/null || continue
   if [ -z "$want" ] || [ "$pid" = "$want" ]; then printf '%s\\n' "$line"; fi
 done < "$list"`)
-  // Log tmux invocations and simulate session creation by outputting the pane PID.
-  program('tmux', `for a in "$@"; do printf '%s\\n' "$a"; done >> '${root}/tmux.log'; echo --- >> '${root}/tmux.log'\n`
-    + `case "$1" in has-session) exit 1;; new-*) touch '${root}/launched'; cat '${root}/pane';; esac`)
-  program('dsh', 'exit 0')
+  // The fake dsh registers itself as the running service and stays alive until afterEach kills it.
+  program('dsh', `profile=superagent; while [ $# -gt 0 ]; do [ "$1" = --profile ] && profile=$2; shift; done
+echo "$$ node node /opt/my tools/dsh --profile $profile --no-open" >> '${root}/ps-started.txt'
+echo $$ >> '${root}/spawned-pids.txt'
+touch '${root}/launched'
+exec sleep 60 >/dev/null 2>&1`)
 })
 afterEach(() => {
   server?.close(); server = undefined
   for (const child of sleepers) child.kill()
   sleepers = []
+  for (const pid of spawnedPids()) { try { process.kill(pid, 'SIGKILL') } catch { /* already gone */ } }
   rmSync(root, { recursive: true, force: true })
 })
 function run(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -54,7 +62,7 @@ function run(...args: string[]): Promise<{ code: number; stdout: string; stderr:
     (error, stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stdout, stderr })))
 }
 const READY = { health: { runtime: { state: 'ready', detail: '' } }, setup: { problem: null, feishuProblem: null } }
-/** Start a mock HTTP server that returns 503 until tmux launches the service (unless always is true). */
+/** Start a mock HTTP server that returns 503 until the spawned service touches `launched` (unless always is true). */
 async function answering(state: unknown = READY, always = false): Promise<string> {
   server = createServer((_request, response) => {
     if (!always && !existsSync(join(root, 'launched'))) { response.writeHead(503).end(); return }
@@ -84,22 +92,19 @@ it('takes no `dsh plugin` command of the profile for its service', async () => {
     `${service} node node /opt/my tools/dsh --profile superagent --no-open`)
   expect(await status('superagent')).toMatchObject({ pids: [service] })
 })
+it('finds a service whose process comm is MainThread', async () => {
+  const service = sleeper()
+  processes(`${service} MainThread node /usr/local/bin/dsh --profile superagent --no-open`)
+  expect(await status('superagent')).toMatchObject({ pids: [service] })
+})
 it('records the service PID at start, and still refuses a second instance the scan finds', async () => {
   const url = await answering()
-  const pid = sleeper()
-  writeFileSync(join(root, 'pane'), `${pid}\n`)
-  started(service(pid))
   const start = await run('start', '--url', url, '--timeout', '10')
-  expect(start).toMatchObject({ code: 0, stdout: expect.stringContaining(`"pids": [\n    ${pid}\n  ]`) })
-  expect(readFileSync(join(control('superagent'), 'service.pid'), 'utf8')).toBe(`${pid}\n`)
-  const tmux = readFileSync(join(root, 'tmux.log'), 'utf8').split('---\n').find(call => call.startsWith('new-session'))!.split('\n')
-  // The checkout's path, which has a space, is one argument, and the log path inside it is quoted for the shell.
-  const checkout = realpathSync(root)
-  expect(tmux).toEqual(expect.arrayContaining(['-P', '-F', '#{pane_pid}', '-c', checkout]))
-  const log = new RegExp(`>> '${checkout}/\\.artifacts/dsh-superagent-superagent-\\d{8}-\\d{6}-\\d+\\.log' 2>&1$`)
-  expect(tmux.find(word => word.startsWith('umask 077; exec '))).toMatch(log)
+  expect(start).toMatchObject({ code: 0 })
+  const pid = Number(readFileSync(join(control('superagent'), 'service.pid'), 'utf8').trim())
+  expect(start.stdout).toContain(`"pids": [\n    ${pid}\n  ]`)
   const second = sleeper()
-  started(service(pid), `${second} node node /opt/dsh --profile superagent`)
+  started(service(pid), service(second))
   const again = await run('start', '--url', url, '--timeout', '10')
   expect(again).toMatchObject({ code: 1, stderr: expect.stringContaining('Multiple dsh-superagent processes') })
   expect(await status('superagent')).toMatchObject({ pids: [pid, second] })
@@ -109,28 +114,6 @@ it('waits only for the process it stopped', async () => {
   // Another instance shows up once the stopped one ended.
   processes(service(pid), `after:${pid} ${sleeper()} node node /opt/dsh --profile superagent`)
   expect(await run('stop', '--stop-timeout', '5')).toMatchObject({ code: 0, stdout: expect.stringContaining('dsh-superagent stopped') })
-}, 20_000)
-it('keeps only the newest logs it wrote for the profile', async () => {
-  const url = await answering()
-  const pid = sleeper()
-  writeFileSync(join(root, 'pane'), `${pid}\n`)
-  started(service(pid))
-  mkdirSync(join(root, '.artifacts'), { recursive: true })
-  for (const profile of ['superagent', 'other']) for (let index = 0; index < 25; index++) {
-    const log = join(root, '.artifacts', `dsh-superagent-${profile}-20260901-0000${String(index).padStart(2, '0')}-1.log`)
-    writeFileSync(log, '')
-    utimesSync(log, 1_700_000_000 + index, 1_700_000_000 + index)
-  }
-  writeFileSync(join(root, '.artifacts', 'dsh-superagent-20260901-000000-1.log'), '')
-  expect(await run('start', '--url', url, '--timeout', '10')).toMatchObject({ code: 0 })
-  const logs = readdirSync(join(root, '.artifacts'))
-  const own = logs.filter(name => name.startsWith('dsh-superagent-superagent-')).sort()
-  expect(own).toHaveLength(20)
-  // The oldest went; the new one stays, with the newest earlier ones. Another profile's logs and older names stay.
-  expect(own).not.toContain('dsh-superagent-superagent-20260901-000000-1.log')
-  expect(own.filter(name => !name.startsWith('dsh-superagent-superagent-20260901-'))).toHaveLength(1)
-  expect(logs.filter(name => name.startsWith('dsh-superagent-other-'))).toHaveLength(25)
-  expect(logs).toContain('dsh-superagent-20260901-000000-1.log')
 }, 20_000)
 it('reports a service whose Feishu bot setup could not check as running, and reads an answer with keys missing', async () => {
   processes(service(sleeper()))
@@ -163,15 +146,14 @@ it('exits 3 while the service waits for setup, from status and from start, which
 }, 20_000)
 it('restarts the service, and a restart whose graceful stop timed out does not keep recovery off', async () => {
   const url = await answering()
-  const old = sleeper(), pid = sleeper()
+  const old = sleeper()
   processes(service(old))
-  writeFileSync(join(root, 'pane'), `${pid}\n`)
-  started(service(pid))
   const restarted = await run('restart', '--url', url, '--timeout', '10', '--stop-timeout', '5')
   expect(restarted).toMatchObject({ code: 0, stdout: expect.stringContaining('dsh-superagent stopped.') })
   expect(restarted.stdout).not.toContain('Automatic recovery is paused')
   expect(existsSync(join(control('superagent'), 'manually-stopped'))).toBe(false)
-  expect(readFileSync(join(control('superagent'), 'service.pid'), 'utf8')).toBe(`${pid}\n`)
+  const pid = Number(readFileSync(join(control('superagent'), 'service.pid'), 'utf8').trim())
+  expect(await status('superagent')).toMatchObject({ pids: [pid] })
   // A service that does not stop in time is left running, and the next check may restart it.
   rmSync(join(root, 'launched'))
   processes(service(sleeper(true)))
@@ -196,27 +178,11 @@ it('refuses to start a service while no process runs it but something answers at
   const url = await answering(READY, true)
   expect(await run('start', '--url', url, '--timeout', '5'))
     .toMatchObject({ code: 1, stderr: expect.stringContaining('An existing orchestrator answers at this URL') })
-  expect(readFileSync(join(root, 'tmux.log'),
-    'utf8').split('---\n').filter(Boolean).map(call => call.split('\n')[0])).toEqual(['has-session'])
-}, 20_000)
-it('starts the service in a new window of the profile\'s tmux session when the session exists', async () => {
-  program('tmux', `for a in "$@"; do printf '%s\\n' "$a"; done >> '${root}/tmux.log'; echo --- >> '${root}/tmux.log'\n`
-    + `case "$1" in has-session) exit 0;; new-*) touch '${root}/launched'; cat '${root}/pane';; esac`)
-  const url = await answering()
-  const pid = sleeper()
-  writeFileSync(join(root, 'pane'), `${pid}\n`)
-  started(service(pid))
-  expect(await run('start', '--url', url, '--timeout', '10')).toMatchObject({ code: 0 })
-  const calls = readFileSync(join(root, 'tmux.log'), 'utf8').split('---\n').map(call => call.split('\n'))
-  expect(calls.find(call => call[0] === 'new-window')).toEqual(expect.arrayContaining(['-t', '=dsh-superagent:']))
-  expect(calls.some(call => call[0] === 'new-session')).toBe(false)
 }, 20_000)
 it('exits 1 when the started service does not answer in time, and leaves its process running', async () => {
-  const pid = sleeper()
-  writeFileSync(join(root, 'pane'), `${pid}\n`)
-  started(service(pid))
-  expect(await run('start', '--url', 'http://127.0.0.1:9', '--timeout', '2'))
-    .toMatchObject({ code: 1, stderr: expect.stringContaining('Startup health check timed out') })
+  const start = await run('start', '--url', 'http://127.0.0.1:9', '--timeout', '2')
+  expect(start).toMatchObject({ code: 1, stderr: expect.stringContaining('Startup health check timed out') })
+  const pid = Number(readFileSync(join(control('superagent'), 'service.pid'), 'utf8').trim())
   expect(() => process.kill(pid, 0)).not.toThrow()
 }, 20_000)
 it('does not signal a process that took the recorded service PID, and keeps a stop that timed out', async () => {
