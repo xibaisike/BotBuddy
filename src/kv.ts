@@ -55,4 +55,11 @@ export const KV = {
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },
+  /**
+   * Forum Source: notification timestamp cursor; per-subscribed-Thread reply timestamp cursor; and per-observed-board
+   * event sequence cursor.
+   */
+  forum: { since: record<string>('forum-since'),
+    cursor: family<string, [thread: string]>('forum-cursor:'),
+    stream: family<number, [board: string]>('forum-stream:') },
 }

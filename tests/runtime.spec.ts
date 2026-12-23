@@ -20,6 +20,8 @@ import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
+import { forumKind } from '../src/sources/forum.ts'
+import { postTrigger } from '../src/sources/forum-trigger.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
@@ -1570,6 +1572,36 @@ it('gives an explicit ticket\'s worker a prompt without the limits of an inferre
   const { sessionId } = await acceptedTicket()
   await runtime.idle()
   expect(sections.get(sessionId)!.text({})).not.toContain(mandateInstructions({ strength: 'inferred' }))
+})
+
+it('gives forum tickets their own workspace under the state directory without running the executor prepare command', async () => {
+  runtime.sources.register(forumKind)
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings(SettingsSchema.parse({ ...settings,
+    policy: { ...settings.policy, sources: { ...settings.policy.sources, forum: { allowed: [{ id: 'alice' }] } } },
+    sources: { ...settings.sources, forum: { enabled: true, config: { url: 'http://127.0.0.1:3210', token: 'agent-token-123', boards: [{ id: 'bugs', listen: 'mentions' }] } } },
+    executor: { ...settings.executor, directory: join(directory, 'repo'), prepare: 'exit 9' } }))
+  const me = { id: 9, login: 'agent', name: 'Agent', bot: false, created_at: '2026-01-01T00:00:00.000Z' }
+  const trigger = postTrigger({
+    id: 1, board: 'bugs', number: 1, title: '论坛请求', body: '你好 @agent', state: 'open',
+    author: { id: 2, login: 'alice', name: 'Alice', bot: false, created_at: '2026-01-01T00:00:00.000Z' },
+    labels: [], reply_count: 0, created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:01.000Z',
+    closed_at: null, path: '/boards/bugs/posts/1',
+  }, me, 'http://127.0.0.1:3210')
+  const reply = { id: 1, post: { board: 'bugs', number: 1, title: '论坛请求' }, author: me, body: '收到', reply_to: null,
+    created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z', path: '/boards/bugs/posts/1#reply-1' }
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ reply, created: true }),
+    { status: 201, headers: { 'content-type': 'application/json' } }))
+  await receive(trigger)
+  expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
+  const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '论坛请求', worktree_name: 'forum-task', acknowledgement: '收到' })
+  const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
+  expect(ticket.execution!.directory).toBe(join(directory, 'forum', ticket.execution!.name))
+  expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({
+    DSH_SUPERAGENT_DIR: join(directory, 'forum', ticket.execution!.name), DSH_SUPERAGENT_FORUM_BOARD: 'bugs', DSH_SUPERAGENT_FORUM_POST: '1' })
+  expect(subprocess.spawn.mock.calls.some(([spec]) => spec.argv[0] === 'sh')).toBe(false)
+  expect(ticket.assignments.at(-1)).toMatchObject({ state: 'running' })
+  expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:3210/api/boards/bugs/posts/1/replies', expect.objectContaining({ method: 'POST' }))
 })
 
 it('runs a launch that fails for a passing reason again on the launch backoff three times, then fails its ticket; a failed prepare fails at once', async () => {

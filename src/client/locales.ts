@@ -32,8 +32,10 @@ const TEXT = {
   'source.feishu': ['飞书', 'Feishu'],
   'source.github': ['GitHub', 'GitHub'],
   'source.github-issue': ['GitHub Issue', 'GitHub Issue'],
+  'source.forum': ['论坛', 'Forum'],
   'health.github': ['GitHub 来源', 'GitHub Source'],
   'health.feishu': ['飞书来源', 'Feishu Source'],
+  'health.forum': ['论坛来源', 'Forum Source'],
   'health.history': ['飞书补收', 'Feishu recovery'],
   'health.runtime': ['dsh-superagent', 'dsh-superagent'],
   'health.models': ['模型服务', 'Model service'],
@@ -569,6 +571,7 @@ const TEXT = {
   'reason.no_mention': ['没有点名智能体，且这个来源不接收其余消息', 'Does not address the agent, and this Source does not receive the rest'],
   'reason.admission_ignored': ['准入设为忽略', 'Admission set to ignore'],
   'reason.chat_not_allowed': ['群不在监听的群里', 'Chat is not a listened chat'],
+  'reason.board_not_allowed': ['版块不在监听的版块里', 'Board is not a listened board'],
   'reason.direct_messages_not_allowed': ['私聊未开放', 'Direct messages are off'],
   'reason.observation_only': ['仅观察的群（旧版过滤）', 'Observe-only chat (legacy filter)'],
   'reason.untracked_source': ['线程未被订阅', 'Thread not subscribed'],
@@ -745,6 +748,7 @@ const TEXT = {
   'healthCode.sourceOff': ['已关闭', HEALTH_TEXT.sourceOff],
   'healthCode.feishuCliUnset': ['来源已打开，还没有设置机器人的 lark-cli', HEALTH_TEXT.feishuCliUnset],
   'healthCode.feishuBotMissing': ['等待飞书机器人', HEALTH_TEXT.feishuBotMissing],
+  'healthCode.forumUnset': ['来源已打开，还没有设置论坛地址和访问令牌', HEALTH_TEXT.forumUnset],
   'healthCode.pollFailures': ['连续 {count} 次轮询失败，最近一次：{error}', HEALTH_TEXT.pollFailures],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT

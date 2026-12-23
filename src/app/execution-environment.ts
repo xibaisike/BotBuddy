@@ -17,6 +17,17 @@ export interface Variable { key: string; value: string; description: Localized; 
 
 export const executionRoot = (settings: Settings, stateDir: string): string => settings.executor.directory || join(stateDir, 'work')
 
+/** Workspace root and prepare command for a Ticket from `source`: the Source kind's own when it declares one, else the Executor's shared settings. */
+export function workspaceOf(input: { sources: SourceRegistry; settings: Settings; stateDir: string; source?: string }): { root: string; prepare: string } {
+  const { sources, settings, stateDir, source } = input
+  const kind = source ? sources.kind(source) : undefined
+  const instance = kind ? sources.instance(kind.kind, settings) : undefined
+  if (kind?.workspace && instance) {
+    return { root: kind.workspace.root({ config: instance.config, stateDir }), prepare: kind.workspace.prepare({ config: instance.config, stateDir }) }
+  }
+  return { root: executionRoot(settings, stateDir), prepare: settings.executor.prepare }
+}
+
 /** Lists all declared variables grouped by owner; `enabled` is false for Sources that are currently switched off. */
 export function declaredVariables(sources: SourceRegistry, settings?: Settings): { owner: string; enabled: boolean; variables: readonly VariableSpec[] }[] {
   const on = new Set(sources.environments(settings).map(item => item.kind.kind))

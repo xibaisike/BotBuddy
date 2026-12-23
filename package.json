@@ -8,6 +8,9 @@
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "bin": {
+    "dsh-superagent-forum": "./lib/forum-cli.js"
+  },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
@@ -16,6 +19,9 @@
     "./client": "./lib/client.js",
     "./github-watch": "./lib/github-watch.js",
     "./feishu-watch": "./lib/feishu-watch.js",
+    "./forum-watch": "./lib/forum-watch.js",
+    "./forum-server": "./lib/forum-server.js",
+    "./forum-cli": "./lib/forum-cli.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },

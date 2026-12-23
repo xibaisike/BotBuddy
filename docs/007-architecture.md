@@ -182,7 +182,7 @@ Each kind has a health entry under its name. It reports an error once one of its
 
 ### Sources
 
-Sources extend the host through `SourceKind`, defined in `src/sources/kind.ts`. A kind declares its identity, title, description, configuration `schema` and `fields`, derived `facts`, and `health` entries. Optional behavior includes `scope`, a `channel` (`allowed`, `send`, `link`), `threadContext`, `find`, `policy`, `environment` and `refreshLabels`.
+Sources extend the host through `SourceKind`, defined in `src/sources/kind.ts`. A kind declares its identity, title, description, configuration `schema` and `fields`, derived `facts`, and `health` entries. Optional behavior includes `scope`, a `channel` (`allowed`, `send`, `link`), `threadContext`, `find`, `policy`, `workspace`, `environment` and `refreshLabels`.
 
 `SourceRegistry` (`registry.ts`) owns registered kinds and stored instances, and implements the Engine's `SourceScope`. Registration claims health entries on `HealthBoard`; duplicate claims and reserved `sync:` names are refused. A SourceContext writes only through its registration's claimed entries, so reports after unregistration do nothing.
 
@@ -194,11 +194,13 @@ Plugins receive `SourceHost`: the registry and `context(kind)`. The kind itself 
 
 That context supplies deployment and commands, setup readiness (`ready`, `configured`, `problem`), configuration, `receive`, `atomic`, and typed `state`. It also exposes Thread reads and metadata writes, Ticket reads and binding/closure commands, Trigger reads, `notify` through Outbox, and `report` for declared health entries.
 
+The Forum Source (`src/sources/forum.ts`) watches a forum HTTP service: notifications that mention the agent, the ordered event streams of boards listened in full, and replies in subscribed Threads. The service (`src/forum/server.ts`) stores users, tokens, boards, labels, numbered posts, replies, notifications, searches and events in SQLite through `ForumStore` (`src/forum/store.ts`), and its CLI (`src/forum/cli.ts`) serves it and manages users, boards and labels. The forum token stays in the Source configuration; Tickets receive only the forum URL, board and post number in their execution environment. Forum Tickets get their own workspace under `<stateDir>/forum` with no prepare command, independent of the Executor's repository root and prepare command.
+
 ### DshExecutor
 
 `DshExecutor` (`src/executor/dsh.ts`) provides one Session and directory per Ticket. `start` and `deliver` enqueue `launch` and `delivery` effects. `stop` cancels the turn through `Store.afterCommit`, so a rolled-back end does not stop the worker.
 
-`prepare(ticket, outcome)` supplies the Engine's `prepareTicket` hook: short name, directory and `ticketExecution` assignment text. `workerSessionId(ticket.id)` derives the Session id.
+`prepare(ticket, outcome)` supplies the Engine's `prepareTicket` hook: short name, directory and `ticketExecution` assignment text. The directory root and prepare command come from the origin Source kind's `workspace` when it declares one, and otherwise from the Executor settings. `workerSessionId(ticket.id)` derives the Session id.
 
 `WorkerSlots` reserves capacity before a launch or a delivery that wakes an idle worker. A human message can use one slot beyond `maxWorkers`, and wakes have priority over launches. `activeCount` supplies panel load.
 
@@ -334,7 +336,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
-| `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
+| `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root, `workspaceOf` (a Ticket's workspace root and prepare command from its origin Source kind or the Executor settings) and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
@@ -374,6 +376,15 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
+| `src/sources/forum.ts` | The Forum kind and plugin entry, exported as `./forum-watch`: a poll round of notifications, observed board events, subscribed Threads, and its own Ticket workspace under `<stateDir>/forum` |
+| `src/sources/forum-api.ts` | Forum HTTP requests with bearer auth and the response schemas |
+| `src/sources/forum-trigger.ts` | Forum posts and replies as Triggers, mentions, board addresses, links, search and Thread refs |
+| `src/sources/forum-channel.ts` | The Forum Channel: idempotent replies, `sent` or `gone`, and links |
+| `src/sources/forum-read.ts` | `forumThreadContext`: a post and its replies by page, the root, and the replied-to reply |
+| `src/forum/errors.ts` | `ForumError`, an error with an HTTP status and machine-readable code for the forum API |
+| `src/forum/store.ts` | `ForumStore`: SQLite persistence and domain operations for users, boards, labels, numbered posts, replies, notifications, search, and ordered events |
+| `src/forum/server.ts` | `startForumServer`: the forum HTTP JSON API with bearer token auth, idempotent replies, pagination, and response URLs |
+| `src/forum/cli.ts` | The forum command-line entry: serving the API and managing users, tokens, boards, and labels |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
@@ -397,7 +408,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-`src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
+`src/sources/github.ts`, `src/sources/feishu.ts` and `src/sources/forum.ts` are also the entries of the three Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch` and `./forum-watch`. `src/forum/server.ts` and `src/forum/cli.ts` are exported as `./forum-server` and `./forum-cli`; the CLI is also the package's `dsh-superagent-forum` binary. The bundle's `cordis.patch.yml` inserts the four plugins, with Feishu and Forum disabled.
 
 ## Tests
 
@@ -408,6 +419,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
+| `tests/forum-system.spec.ts` | The forum system: SQLite users, boards and labels, numbered posts and replies, idempotent replies, mentions, notifications, ordered events, search, HTTP auth and errors, and the CLI |
+| `tests/forum-source.spec.ts` | The Forum Source on a `SourceContext`: trigger mapping, policy and environment fields, workspace root and prepare command, notifications, observed boards, subscribed Threads, Thread context, Channel replies, and health |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
