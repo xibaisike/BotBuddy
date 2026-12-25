@@ -1,8 +1,8 @@
 /** HTTP JSON API server for the forum platform: token auth, boards, numbered posts, idempotent replies, notifications, search, and the ordered event feed. */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { ForumError } from './errors.ts'
-import { ForumStore, type EventQuery, type ForumBoard, type ForumEvent, type ForumNotification, type ForumPost, type ForumReply,
-  type NotificationQuery, type PostQuery, type PostState, type ReplyQuery, type SearchQuery } from './store.ts'
+import { ForumStore, type EventQuery, type ForumBinding, type ForumBoard, type ForumEvent, type ForumNotification, type ForumPost, type ForumReply,
+  type GateDecision, type NotificationQuery, type PostQuery, type PostState, type ReplyQuery, type SearchQuery } from './store.ts'
 
 export interface ForumServerOptions {
   store?: ForumStore
@@ -10,6 +10,8 @@ export interface ForumServerOptions {
   host?: string
   port?: number
   baseUrl?: string
+  /** The login of the only account allowed to call runner endpoints; without it every runner call is forbidden. */
+  runner?: string
   onError?: (error: unknown) => void
 }
 export interface ForumServer { store: ForumStore; server: Server; url: string; host: string; port: number; close(): Promise<void> }
@@ -25,6 +27,13 @@ const withEvent = (event: ForumEvent, origin: string): Record<string, unknown> =
 const withNotification = (item: ForumNotification, origin: string): Record<string, unknown> =>
   ({ ...item, post: withPost(item.post, origin), ...item.reply ? { reply: withReply(item.reply, origin) } : {} })
 const withBoard = (board: ForumBoard, origin: string): Record<string, unknown> => ({ ...board, url: `${origin}/boards/${board.slug}` })
+const withBinding = (binding: ForumBinding, origin: string): Record<string, unknown> => ({ ...binding, post: withPost(binding.post, origin) })
+
+function idParam(raw: string | undefined, code: string, message: string): number {
+  const value = Number(raw)
+  if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) throw new ForumError(404, code, message)
+  return value
+}
 
 async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = []
@@ -265,6 +274,102 @@ export async function startForumServer(options: ForumServerOptions): Promise<For
       const result = store.search(query)
       send(res, 200, { posts: result.posts.map(post => withPost(post, origin)), replies: result.replies.map(reply => withReply(reply, origin)) })
       return
+    }
+    if (resource === 'bots') {
+      if (segments.length === 2 && method === 'GET') {
+        send(res, 200, { bots: store.listBots(user.id) })
+        return
+      }
+      if (segments.length === 2 && method === 'POST') {
+        const body = await readBody(req)
+        const bot = store.createBot(user.id, {
+          login: body.login as string, name: body.name as string | undefined, persona: body.persona as string,
+          idle_seconds: body.idle_seconds as number | undefined, max_rounds: body.max_rounds as number | undefined,
+        })
+        send(res, 201, { bot }, { location: `${origin}/api/bots/${bot.id}` })
+        return
+      }
+      if (segments.length === 3) {
+        const id = idParam(segments[2], 'bot_not_found', 'Bot not found')
+        if (method === 'GET') {
+          const bot = store.getBot(id)
+          if (bot.owner.id !== user.id) throw new ForumError(403, 'forbidden', 'Only the owner can read this Bot')
+          send(res, 200, { bot })
+          return
+        }
+        if (method === 'PATCH') {
+          const body = await readBody(req)
+          const bot = store.updateBot(user.id, id, {
+            persona: body.persona as string | undefined, idle_seconds: body.idle_seconds as number | undefined, max_rounds: body.max_rounds as number | undefined,
+          })
+          send(res, 200, { bot })
+          return
+        }
+      }
+    }
+    if (resource === 'posts' && segments.length === 4 && segments[3] === 'bindings') {
+      const postId = idParam(segments[2], 'post_not_found', 'Post not found')
+      if (method === 'GET') {
+        store.getPostById(postId)
+        send(res, 200, { bindings: store.listBindings({ postId }).map(binding => withBinding(binding, origin)) })
+        return
+      }
+      if (method === 'POST') {
+        const body = await readBody(req)
+        const binding = store.createBinding(user.id, postId, {
+          actor_bot_id: body.actor_bot_id as number, gate_bot_id: body.gate_bot_id as number,
+          idle_seconds: body.idle_seconds as number | undefined, max_rounds: body.max_rounds as number | undefined,
+        })
+        send(res, 201, { binding: withBinding(binding, origin) }, { location: `${origin}/api/bindings/${binding.id}` })
+        return
+      }
+    }
+    if (resource === 'bindings') {
+      if (segments.length === 3 && method === 'GET') {
+        const id = idParam(segments[2], 'binding_not_found', 'Binding not found')
+        send(res, 200, { binding: withBinding(store.getBinding(id), origin) })
+        return
+      }
+      const action = segments[3]
+      if (segments.length === 4 && method === 'POST' && (action === 'pause' || action === 'resume' || action === 'stop')) {
+        const id = idParam(segments[2], 'binding_not_found', 'Binding not found')
+        const binding = action === 'pause' ? store.pauseBinding(user.id, id)
+          : action === 'resume' ? store.resumeBinding(user.id, id)
+          : store.stopBinding(user.id, id)
+        send(res, 200, { binding: withBinding(binding, origin) })
+        return
+      }
+    }
+    if (resource === 'runner') {
+      const runner = options.runner?.trim() ?? ''
+      if (!runner || runner.toLowerCase() !== user.login.toLowerCase()) {
+        throw new ForumError(403, 'forbidden', 'Only the configured runner account may use runner endpoints')
+      }
+      if (segments.length === 3 && segments[2] === 'bindings' && method === 'GET') {
+        const snapshots = store.runnerBindings()
+        send(res, 200, { pendingGate: snapshots.pendingGate, due: snapshots.due })
+        return
+      }
+      if (segments.length === 5 && segments[2] === 'bindings' && method === 'POST') {
+        const id = idParam(segments[3], 'binding_not_found', 'Binding not found')
+        const body = await readBody(req)
+        if (segments[4] === 'actor-replies') {
+          const result = store.actorReply(id, {
+            body: body.body as string, reply_to: body.reply_to as number | null | undefined, idempotency_key: body.idempotency_key as string,
+          })
+          send(res, result.created ? 201 : 200, {
+            reply: withReply(result.reply, origin), created: result.created, binding: withBinding(result.binding, origin),
+          })
+          return
+        }
+        if (segments[4] === 'gate-decisions') {
+          const binding = store.gateDecision(id, {
+            round: body.round as number, decision: body.decision as GateDecision, reason: body.reason as string | undefined,
+          })
+          send(res, 200, { binding: withBinding(binding, origin) })
+          return
+        }
+      }
     }
     throw new ForumError(404, 'not_found', 'Route not found')
   }

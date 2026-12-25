@@ -83,3 +83,19 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
 })
+
+it('rejects wildcard binds and enforces same-origin management requests', async () => {
+  const call = serve({})
+  expect(await call('GET', 'overview', undefined, { host: 'evil.example:3082' })).toMatchObject({ status: 403 })
+  expect(await call('GET', 'overview', undefined, { origin: 'http://evil.example' })).toMatchObject({ status: 403 })
+  expect(await call('GET', 'overview', undefined, { 'x-orchestrator-request': undefined })).toMatchObject({ status: 403 })
+  // The bound host carrying the panel header is admitted; an unknown path then answers 404, not 403.
+  expect((await call('GET', 'overview')).status).not.toBe(403)
+  expect((await call('GET', 'overview', undefined, { host: 'localhost:3082' })).status).not.toBe(403)
+  // A specific non-loopback bind address admits its own host and rejects others.
+  const lan = serve({}, '192.168.148.121')
+  expect((await lan('GET', 'overview', undefined, { host: '192.168.148.121:3082' })).status).not.toBe(403)
+  expect((await lan('GET', 'overview', undefined, { host: '127.0.0.1:3082' })).status).toBe(403)
+  // A wildcard bind is rejected because it would expose management on every interface.
+  expect(() => serve({}, '0.0.0.0')).toThrow(/wildcard/)
+})

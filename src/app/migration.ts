@@ -17,7 +17,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -88,6 +88,21 @@ export function migrateTo11(store: Store): void {
   }
   step('the reasons', () => { reasonsAsCodes(store) })
   step('the Triggers\' times', () => { triggerTimes(store) })
+}
+/**
+ * Schema 12 adds the GitHub persona-bot control plane: bot definitions and issue bindings with their round/posting/escalation
+ * state. The tables are additive and empty on upgrade, so existing triggers, tickets, and settings are untouched. The peer
+ * Bots module owns that state in its own database, so nothing here reads these tables any more; they stay for an installation
+ * that still has them, and the Bots module's one-time import copies them out.
+ */
+export function migrateTo12(store: Store): void {
+  store.db.exec(`
+    CREATE TABLE IF NOT EXISTS github_bots (id TEXT PRIMARY KEY, value TEXT NOT NULL, app_login TEXT NOT NULL UNIQUE);
+    CREATE TABLE IF NOT EXISTS github_issue_bindings (id TEXT PRIMARY KEY, value TEXT NOT NULL,
+      repository TEXT NOT NULL, issue_number INTEGER NOT NULL, state TEXT NOT NULL);
+    CREATE UNIQUE INDEX IF NOT EXISTS github_issue_bindings_live ON github_issue_bindings(repository, issue_number)
+      WHERE state IN ('active', 'paused');
+  `)
 }
 /**
  * Normalize trigger and thread timestamps to fixed-width millisecond ISO strings so lexicographical text order matches

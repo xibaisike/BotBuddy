@@ -41,6 +41,34 @@ export interface EventQuery { after?: number; tail?: boolean; limit?: number }
 export interface NotificationQuery { since?: string; after?: number; unread?: boolean; order?: 'asc' | 'desc'; limit?: number }
 export interface SearchQuery { q: string; board?: string; state?: PostState; label?: string; author?: string; limit?: number }
 
+export type BindingState = 'active' | 'paused' | 'stopped'
+export type PauseReason = 'user' | 'gate_escalation' | 'gate_error' | 'max_rounds'
+export type StopReason = 'owner' | 'thread_closed'
+export type GateDecision = 'continue' | 'escalate' | 'error'
+export interface BotInput { login: string; name?: string; persona: string; idle_seconds?: number; max_rounds?: number }
+export interface BotPatch { persona?: string; idle_seconds?: number; max_rounds?: number }
+/** An owner-defined Bot persona backed by a bot-flagged forum account; no token is ever part of it. */
+export interface ForumBot {
+  id: number; owner: ForumUser; user: ForumUser; persona: string
+  idle_seconds: number; max_rounds: number; created_at: string; updated_at: string
+}
+export interface BindingInput { actor_bot_id: number; gate_bot_id: number; idle_seconds?: number; max_rounds?: number }
+/** A thread's bound actor and Gate Bots with their round budget, epoch, and lifecycle state. */
+export interface ForumBinding {
+  id: number; post: ForumPost; owner: ForumUser; actor: ForumBot; gate: ForumBot
+  state: BindingState; pause_reason: PauseReason | null; stop_reason: StopReason | null
+  idle_seconds: number; max_rounds: number; epoch: number; rounds: number; gate_judged_rounds: number
+  pending_gate_round: number | null; created_at: string; updated_at: string
+}
+/** What the runner needs to run a turn: the binding's budget and epoch, its thread, and the public Bot personas. */
+export interface RunnerBinding {
+  id: number; state: BindingState; pause_reason: PauseReason | null; stop_reason: StopReason | null
+  idle_seconds: number; max_rounds: number; epoch: number; rounds: number; gate_judged_rounds: number
+  pending_gate_round: number | null; last_activity_at: string; next_due_at: string; owner_login: string
+  post: { id: number; board: string; number: number; title: string; state: PostState; path: string }
+  actor: ForumBot; gate: ForumBot
+}
+
 const STATES: readonly PostState[] = ['open', 'closed', 'resolved']
 const LOGIN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}$/
 const SLUG = /^[a-z0-9][a-z0-9-]{0,31}$/
@@ -48,7 +76,7 @@ const LABEL = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}$/
 const COLOR = /^#[0-9a-fA-F]{3,8}$/
 const TOKEN = /^[A-Za-z0-9._~-]{8,200}$/
 const MENTION = /(^|[^A-Za-z0-9_@])@([A-Za-z0-9][A-Za-z0-9_.-]*)/g
-const now = () => new Date().toISOString()
+const systemNow = () => new Date().toISOString()
 const invalid = (field: string, message: string): never => { throw new ForumError(422, 'validation_failed', `${field} ${message}`) }
 
 const text = (value: unknown, field: string, max: number, min = 1): string => {
@@ -70,12 +98,18 @@ const optionalBody = (value: unknown, field: string, max: number): string => {
   if (value.length > max) return invalid(field, `must be at most ${max} characters`)
   return value
 }
-const nextAt = (previous: string): string => {
-  const at = now()
+const nextAt = (previous: string, at: string): string => {
   if (at > previous) return at
   const ms = Date.parse(previous)
   return Number.isFinite(ms) ? new Date(ms + 1).toISOString() : at
 }
+const intIn = (value: unknown, field: string, min: number, max: number): number => {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    return invalid(field, `must be an integer between ${min} and ${max}`)
+  }
+  return value
+}
+const IDLE_DEFAULT = 180, ROUNDS_DEFAULT = 6
 function stateOf(value: unknown): PostState {
   if (typeof value !== 'string' || !STATES.includes(value as PostState)) return invalid('state', 'must be open, closed, or resolved')
   return value as PostState
@@ -87,8 +121,11 @@ function mentionedLogins(value: string): string[] {
 /** SQLite store holding the forum's users, boards, labels, posts, replies, notifications, and ordered change events. */
 export class ForumStore {
   readonly db: DatabaseSync
+  /** The store's clock; injectable so due calculation and idle re-checks can be pinned in tests. */
+  private readonly now: () => string
 
-  constructor(readonly path: string) {
+  constructor(readonly path: string, options: { clock?: () => string } = {}) {
+    this.now = options.clock ?? systemNow
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     this.db.exec(`
@@ -130,6 +167,19 @@ export class ForumStore {
         post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE, reply_id INTEGER REFERENCES replies(id),
         created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS events_board ON events (board_id, seq);
+      CREATE TABLE IF NOT EXISTS forum_bots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES users(id), user_id INTEGER NOT NULL UNIQUE REFERENCES users(id),
+        persona TEXT NOT NULL, idle_seconds INTEGER NOT NULL, max_rounds INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS thread_bindings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+        owner_id INTEGER NOT NULL REFERENCES users(id), actor_bot_id INTEGER NOT NULL REFERENCES forum_bots(id), gate_bot_id INTEGER NOT NULL REFERENCES forum_bots(id),
+        state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','paused','stopped')),
+        pause_reason TEXT CHECK (pause_reason IN ('user','gate_escalation','gate_error','max_rounds')),
+        stop_reason TEXT CHECK (stop_reason IN ('owner','thread_closed')),
+        idle_seconds INTEGER NOT NULL, max_rounds INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 1, rounds INTEGER NOT NULL DEFAULT 0,
+        gate_judged_rounds INTEGER NOT NULL DEFAULT 0, pending_gate_round INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        CHECK (actor_bot_id <> gate_bot_id));
+      CREATE UNIQUE INDEX IF NOT EXISTS thread_bindings_live ON thread_bindings (post_id) WHERE state IN ('active','paused');
     `)
   }
 
@@ -162,7 +212,7 @@ export class ForumStore {
     return this.tx(() => {
       if (this.db.prepare('SELECT 1 FROM users WHERE login=? COLLATE NOCASE').get(login)) throw new ForumError(409, 'user_exists', 'Login already exists')
       if (this.db.prepare('SELECT 1 FROM users WHERE token=?').get(token)) throw new ForumError(409, 'token_exists', 'Token already exists')
-      const createdAt = now()
+      const createdAt = this.now()
       const result = this.db.prepare('INSERT INTO users (login, name, token, bot, created_at) VALUES (?,?,?,?,?)')
         .run(login, name, token, input.bot ? 1 : 0, createdAt)
       return { user: this.userById(Number(result.lastInsertRowid)), token }
@@ -210,7 +260,7 @@ export class ForumStore {
     const description = input.description === undefined ? '' : text(input.description, 'description', 500, 0)
     return this.tx(() => {
       if (this.db.prepare('SELECT 1 FROM boards WHERE slug=? COLLATE NOCASE').get(slug)) throw new ForumError(409, 'board_exists', 'Board already exists')
-      const result = this.db.prepare('INSERT INTO boards (slug, name, description, created_at) VALUES (?,?,?,?)').run(slug, name, description, now())
+      const result = this.db.prepare('INSERT INTO boards (slug, name, description, created_at) VALUES (?,?,?,?)').run(slug, name, description, this.now())
       return this.boardById(Number(result.lastInsertRowid))
     })
   }
@@ -304,12 +354,12 @@ export class ForumStore {
     for (const userId of userIds) {
       if (userId === actorId || sent.has(userId)) continue
       sent.add(userId)
-      insert.run(userId, actorId, reason, postId, replyId, now())
+      insert.run(userId, actorId, reason, postId, replyId, this.now())
     }
   }
 
-  private recordEvent(boardId: number, type: EventType, postId: number, replyId: number | null = null, at = now()): void {
-    this.db.prepare('INSERT INTO events (board_id, type, post_id, reply_id, created_at) VALUES (?,?,?,?,?)').run(boardId, type, postId, replyId, at)
+  private recordEvent(boardId: number, type: EventType, postId: number, replyId: number | null = null, at?: string): void {
+    this.db.prepare('INSERT INTO events (board_id, type, post_id, reply_id, created_at) VALUES (?,?,?,?,?)').run(boardId, type, postId, replyId, at ?? this.now())
   }
 
   createPost(actorId: number, boardSlug: string, input: PostInput): ForumPost {
@@ -320,7 +370,7 @@ export class ForumStore {
       const board = this.boardRow(boardSlug)
       this.userById(actorId)
       const labels = input.labels === undefined ? [] : this.canonicalLabels(board.id, input.labels)
-      const at = now()
+      const at = this.now()
       const number = board.next_number
       this.db.prepare('UPDATE boards SET next_number=? WHERE id=?').run(number + 1, board.id)
       const result = this.db.prepare(`INSERT INTO posts (board_id, number, title, body, state, author_id, created_at, updated_at, closed_at)
@@ -338,6 +388,9 @@ export class ForumStore {
     if (!Number.isInteger(number) || number < 1) throw new ForumError(404, 'post_not_found', 'Post not found')
     return this.postById(this.postRow(board.id, number))
   }
+
+  /** A post by its own id, for callers that address posts directly rather than through a board and number. */
+  getPostById(id: number): ForumPost { return this.postById(id) }
 
   private postQueryWhere(boardId: number, query: PostQuery, params: SQLInputValue[]): string {
     const where = ['p.board_id=?']
@@ -381,7 +434,7 @@ export class ForumStore {
       const changed = title !== current.title || body !== current.body || state !== current.state
         || JSON.stringify(labels) !== JSON.stringify(current.labels)
       if (!changed) return current
-      const at = nextAt(current.updated_at)
+      const at = nextAt(current.updated_at, this.now())
       const closedAt = state === 'open' ? null : current.closed_at ?? at
       this.db.prepare('UPDATE posts SET title=?, body=?, state=?, updated_at=?, closed_at=? WHERE id=?').run(title, body, state, at, closedAt, postId)
       if (patch.labels !== undefined) this.saveLabels(postId, labels)
@@ -393,6 +446,11 @@ export class ForumStore {
         const participants = this.db.prepare('SELECT DISTINCT author_id FROM replies WHERE post_id=?').all(postId)
           .map(row => Number(row.author_id))
         this.notify(actorId, [current.author.id, ...participants], 'state', postId)
+        // Closing or resolving a thread stops its automation for good; reopening it does not revive the binding.
+        if (state !== 'open') {
+          this.db.prepare(`UPDATE thread_bindings SET state='stopped', stop_reason='thread_closed', updated_at=?
+            WHERE post_id=? AND state IN ('active','paused')`).run(at, postId)
+        }
       }
       return this.postById(postId)
     })
@@ -421,37 +479,45 @@ export class ForumStore {
   }
 
   createReply(actorId: number, boardSlug: string, number: number, input: ReplyInput): { reply: ForumReply; created: boolean } {
-    const body = bodyText(input.body, 'body', 50_000)
-    const key = input.idempotency_key === undefined ? undefined : text(input.idempotency_key, 'idempotency_key', 200)
     return this.tx(() => {
       const board = this.boardRow(boardSlug)
-      const postId = this.postRow(board.id, number)
-      this.userById(actorId)
-      const post = this.postById(postId)
-      if (key !== undefined) {
-        const existing = this.db.prepare('SELECT id FROM replies WHERE post_id=? AND idempotency_key=?').get(postId, key)
-        if (existing) return { reply: this.replyById(Number(existing.id)), created: false }
-      }
-      if (post.state !== 'open') throw new ForumError(403, 'post_closed', 'Post is closed')
-      const replyTo = input.reply_to == null ? null : Number(input.reply_to)
-      let parentAuthorId: number | undefined
-      if (replyTo !== null) {
-        if (!Number.isInteger(replyTo)) return invalid('reply_to', 'must be a reply ID')
-        const parent = this.db.prepare('SELECT id, author_id FROM replies WHERE id=? AND post_id=?').get(replyTo, postId)
-        if (!parent) throw new ForumError(422, 'invalid_parent', 'Reply target does not belong to this post')
-        parentAuthorId = Number(parent.author_id)
-      }
-      const at = now()
-      const result = this.db.prepare('INSERT INTO replies (post_id, author_id, body, reply_to, idempotency_key, created_at, updated_at) VALUES (?,?,?,?,?,?,?)')
-        .run(postId, actorId, body, replyTo, key ?? null, at, at)
-      const replyId = Number(result.lastInsertRowid)
-      this.db.prepare('UPDATE posts SET updated_at=? WHERE id=?').run(nextAt(post.updated_at), postId)
-      this.recordEvent(board.id, 'reply.created', postId, replyId, at)
-      const mentioned = new Set(this.mentionUsers(body).map(user => user.id))
-      this.notify(actorId, mentioned, 'mention', postId, replyId)
-      this.notify(actorId, [post.author.id, ...parentAuthorId === undefined ? [] : [parentAuthorId]], 'reply', postId, replyId)
-      return { reply: this.replyById(replyId), created: true }
+      return this.insertReply(actorId, this.postRow(board.id, number), input)
     })
+  }
+
+  /**
+   * Creates a reply inside the caller's transaction: `tx()` is non-reentrant, so the runner operations compose this instead of
+   * `createReply`. Validation, idempotency, the closed-post check, the event and the notifications are the ordinary reply path.
+   */
+  private insertReply(actorId: number, postId: number, input: ReplyInput): { reply: ForumReply; created: boolean } {
+    const body = bodyText(input.body, 'body', 50_000)
+    const key = input.idempotency_key === undefined ? undefined : text(input.idempotency_key, 'idempotency_key', 200)
+    this.userById(actorId)
+    const post = this.postById(postId)
+    if (key !== undefined) {
+      const existing = this.db.prepare('SELECT id FROM replies WHERE post_id=? AND idempotency_key=?').get(postId, key)
+      if (existing) return { reply: this.replyById(Number(existing.id)), created: false }
+    }
+    if (post.state !== 'open') throw new ForumError(403, 'post_closed', 'Post is closed')
+    const replyTo = input.reply_to == null ? null : Number(input.reply_to)
+    let parentAuthorId: number | undefined
+    if (replyTo !== null) {
+      if (!Number.isInteger(replyTo)) return invalid('reply_to', 'must be a reply ID')
+      const parent = this.db.prepare('SELECT id, author_id FROM replies WHERE id=? AND post_id=?').get(replyTo, postId)
+      if (!parent) throw new ForumError(422, 'invalid_parent', 'Reply target does not belong to this post')
+      parentAuthorId = Number(parent.author_id)
+    }
+    const at = this.now()
+    const result = this.db.prepare('INSERT INTO replies (post_id, author_id, body, reply_to, idempotency_key, created_at, updated_at) VALUES (?,?,?,?,?,?,?)')
+      .run(postId, actorId, body, replyTo, key ?? null, at, at)
+    const replyId = Number(result.lastInsertRowid)
+    this.db.prepare('UPDATE posts SET updated_at=? WHERE id=?').run(nextAt(post.updated_at, this.now()), postId)
+    const boardId = Number(this.db.prepare('SELECT board_id FROM posts WHERE id=?').get(postId)!.board_id)
+    this.recordEvent(boardId, 'reply.created', postId, replyId, at)
+    const mentioned = new Set(this.mentionUsers(body).map(user => user.id))
+    this.notify(actorId, mentioned, 'mention', postId, replyId)
+    this.notify(actorId, [post.author.id, ...parentAuthorId === undefined ? [] : [parentAuthorId]], 'reply', postId, replyId)
+    return { reply: this.replyById(replyId), created: true }
   }
 
   getReply(boardSlug: string, number: number, replyId: number): ForumReply {
@@ -484,7 +550,7 @@ export class ForumStore {
       const { postId, reply } = this.replyPostRow(board.id, number, replyId)
       if (reply.author.id !== actorId) throw new ForumError(403, 'forbidden', 'Only the author can edit this reply')
       if (body === reply.body) return reply
-      const at = nextAt(reply.updated_at)
+      const at = nextAt(reply.updated_at, this.now())
       this.db.prepare('UPDATE replies SET body=?, updated_at=? WHERE id=?').run(body, at, replyId)
       this.recordEvent(board.id, 'reply.updated', postId, replyId, at)
       const previous = new Set(mentionedLogins(reply.body))
@@ -589,5 +655,250 @@ export class ForumStore {
       JOIN users u ON u.id=r.author_id WHERE ${replyWhere.join(' AND ')} ORDER BY r.updated_at DESC, r.id DESC LIMIT ?`)
       .all(...replyParams, limit).map(row => this.replyById(Number(row.id)))
     return { posts, replies }
+  }
+
+  // ---- Bot definitions: an owner's persona backed by a bot-flagged forum account whose token is never returned ----
+
+  private botById(id: number): ForumBot {
+    const row = this.db.prepare(`SELECT id, owner_id, user_id, persona, idle_seconds, max_rounds, created_at, updated_at FROM forum_bots WHERE id=?`).get(id)
+    if (!row) throw new ForumError(404, 'bot_not_found', 'Bot not found')
+    return {
+      id: Number(row.id), owner: this.userById(Number(row.owner_id)), user: this.userById(Number(row.user_id)),
+      persona: String(row.persona), idle_seconds: Number(row.idle_seconds), max_rounds: Number(row.max_rounds),
+      created_at: String(row.created_at), updated_at: String(row.updated_at),
+    }
+  }
+
+  createBot(ownerId: number, input: BotInput): ForumBot {
+    const login = typeof input.login === 'string' ? input.login.trim() : ''
+    if (!LOGIN.test(login)) return invalid('login', 'must start with a letter or digit and contain only letters, digits, _, ., or - (up to 39 characters)')
+    const name = input.name === undefined || input.name.trim() === '' ? login : text(input.name, 'name', 100)
+    const persona = text(input.persona, 'persona', 2000)
+    const idleSeconds = input.idle_seconds === undefined ? IDLE_DEFAULT : intIn(input.idle_seconds, 'idle_seconds', 1, 86400)
+    const maxRounds = input.max_rounds === undefined ? ROUNDS_DEFAULT : intIn(input.max_rounds, 'max_rounds', 1, 20)
+    return this.tx(() => {
+      const owner = this.userById(ownerId)
+      if (owner.bot) throw new ForumError(403, 'forbidden', 'Only a person can own a Bot')
+      if (this.db.prepare('SELECT 1 FROM users WHERE login=? COLLATE NOCASE').get(login)) throw new ForumError(409, 'user_exists', 'Login already exists')
+      const at = this.now()
+      const user = this.db.prepare('INSERT INTO users (login, name, token, bot, created_at) VALUES (?,?,?,1,?)')
+        .run(login, name, `frm_${randomBytes(24).toString('hex')}`, at)
+      const bot = this.db.prepare(`INSERT INTO forum_bots (owner_id, user_id, persona, idle_seconds, max_rounds, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?)`).run(ownerId, Number(user.lastInsertRowid), persona, idleSeconds, maxRounds, at, at)
+      return this.botById(Number(bot.lastInsertRowid))
+    })
+  }
+
+  listBots(ownerId: number): ForumBot[] {
+    return this.db.prepare('SELECT id FROM forum_bots WHERE owner_id=? ORDER BY id').all(ownerId).map(row => this.botById(Number(row.id)))
+  }
+
+  getBot(id: number): ForumBot { return this.botById(id) }
+
+  updateBot(actorId: number, id: number, patch: BotPatch): ForumBot {
+    return this.tx(() => {
+      const bot = this.botById(id)
+      if (bot.owner.id !== actorId) throw new ForumError(403, 'forbidden', 'Only the owner can update this Bot')
+      const persona = patch.persona === undefined ? bot.persona : text(patch.persona, 'persona', 2000)
+      const idleSeconds = patch.idle_seconds === undefined ? bot.idle_seconds : intIn(patch.idle_seconds, 'idle_seconds', 1, 86400)
+      const maxRounds = patch.max_rounds === undefined ? bot.max_rounds : intIn(patch.max_rounds, 'max_rounds', 1, 20)
+      this.db.prepare('UPDATE forum_bots SET persona=?, idle_seconds=?, max_rounds=?, updated_at=? WHERE id=?')
+        .run(persona, idleSeconds, maxRounds, this.now(), id)
+      return this.botById(id)
+    })
+  }
+
+  // ---- Thread bindings: one actor Bot and a required distinct Gate Bot, with an owner-controlled round budget ----
+
+  private bindingById(id: number): ForumBinding {
+    const row = this.db.prepare('SELECT * FROM thread_bindings WHERE id=?').get(id)
+    if (!row) throw new ForumError(404, 'binding_not_found', 'Binding not found')
+    return {
+      id: Number(row.id), post: this.postById(Number(row.post_id)), owner: this.userById(Number(row.owner_id)),
+      actor: this.botById(Number(row.actor_bot_id)), gate: this.botById(Number(row.gate_bot_id)),
+      state: String(row.state) as BindingState,
+      pause_reason: row.pause_reason == null ? null : String(row.pause_reason) as PauseReason,
+      stop_reason: row.stop_reason == null ? null : String(row.stop_reason) as StopReason,
+      idle_seconds: Number(row.idle_seconds), max_rounds: Number(row.max_rounds), epoch: Number(row.epoch),
+      rounds: Number(row.rounds), gate_judged_rounds: Number(row.gate_judged_rounds),
+      pending_gate_round: row.pending_gate_round == null ? null : Number(row.pending_gate_round),
+      created_at: String(row.created_at), updated_at: String(row.updated_at),
+    }
+  }
+
+  createBinding(ownerId: number, postId: number, input: BindingInput): ForumBinding {
+    return this.tx(() => {
+      const post = this.postById(postId)
+      const owner = this.userById(ownerId)
+      if (post.author.id !== ownerId || owner.bot) throw new ForumError(403, 'forbidden', 'Only the thread author can bind Bots to this post')
+      if (post.state !== 'open') throw new ForumError(409, 'post_closed', 'Post is closed')
+      if (!Number.isInteger(input.actor_bot_id)) return invalid('actor_bot_id', 'must be a Bot ID')
+      if (!Number.isInteger(input.gate_bot_id)) return invalid('gate_bot_id', 'must be a Bot ID')
+      const actor = this.botById(Number(input.actor_bot_id))
+      const gate = this.botById(Number(input.gate_bot_id))
+      if (actor.id === gate.id) return invalid('gate_bot_id', 'must be a different Bot than the actor')
+      if (actor.owner.id !== ownerId || gate.owner.id !== ownerId) throw new ForumError(403, 'forbidden', 'Both Bots must belong to the binding owner')
+      const idleSeconds = input.idle_seconds === undefined ? actor.idle_seconds : intIn(input.idle_seconds, 'idle_seconds', 1, 86400)
+      const maxRounds = input.max_rounds === undefined ? actor.max_rounds : intIn(input.max_rounds, 'max_rounds', 1, 20)
+      if (this.db.prepare("SELECT 1 FROM thread_bindings WHERE post_id=? AND state IN ('active','paused')").get(postId)) {
+        throw new ForumError(409, 'binding_exists', 'This post already has a live binding')
+      }
+      const at = this.now()
+      const result = this.db.prepare(`INSERT INTO thread_bindings (post_id, owner_id, actor_bot_id, gate_bot_id, state, idle_seconds, max_rounds,
+        epoch, rounds, gate_judged_rounds, pending_gate_round, created_at, updated_at) VALUES (?,?,?,?,'active',?,?,1,0,0,NULL,?,?)`)
+        .run(postId, ownerId, actor.id, gate.id, idleSeconds, maxRounds, at, at)
+      return this.bindingById(Number(result.lastInsertRowid))
+    })
+  }
+
+  listBindings(filter: { postId?: number; ownerId?: number } = {}): ForumBinding[] {
+    const where: string[] = [], params: SQLInputValue[] = []
+    if (filter.postId !== undefined) { where.push('post_id=?'); params.push(filter.postId) }
+    if (filter.ownerId !== undefined) { where.push('owner_id=?'); params.push(filter.ownerId) }
+    const clause = where.length ? ` WHERE ${where.join(' AND ')}` : ''
+    return this.db.prepare(`SELECT id FROM thread_bindings${clause} ORDER BY id`).all(...params).map(row => this.bindingById(Number(row.id)))
+  }
+
+  getBinding(id: number): ForumBinding { return this.bindingById(id) }
+
+  pauseBinding(actorId: number, id: number): ForumBinding {
+    return this.tx(() => {
+      const binding = this.bindingById(id)
+      if (binding.owner.id !== actorId) throw new ForumError(403, 'forbidden', 'Only the binding owner can pause it')
+      if (binding.state !== 'active') throw new ForumError(409, 'invalid_transition', 'Only an active binding can be paused')
+      this.db.prepare("UPDATE thread_bindings SET state='paused', pause_reason='user', updated_at=? WHERE id=?").run(this.now(), id)
+      return this.bindingById(id)
+    })
+  }
+
+  /** Owner resume: a fresh round budget in a new epoch, so a post-resume round can never match a pre-pause reply's key. */
+  resumeBinding(actorId: number, id: number): ForumBinding {
+    return this.tx(() => {
+      const binding = this.bindingById(id)
+      if (binding.owner.id !== actorId) throw new ForumError(403, 'forbidden', 'Only the binding owner can resume it')
+      if (binding.state !== 'paused') throw new ForumError(409, 'invalid_transition', 'Only a paused binding can be resumed')
+      this.db.prepare(`UPDATE thread_bindings SET state='active', pause_reason=NULL, stop_reason=NULL, epoch=epoch+1, rounds=0,
+        gate_judged_rounds=0, pending_gate_round=NULL, updated_at=? WHERE id=?`).run(this.now(), id)
+      return this.bindingById(id)
+    })
+  }
+
+  stopBinding(actorId: number, id: number): ForumBinding {
+    return this.tx(() => {
+      const binding = this.bindingById(id)
+      if (binding.owner.id !== actorId) throw new ForumError(403, 'forbidden', 'Only the binding owner can stop it')
+      if (binding.state === 'stopped') throw new ForumError(409, 'invalid_transition', 'A stopped binding cannot change again')
+      this.db.prepare("UPDATE thread_bindings SET state='stopped', stop_reason='owner', updated_at=? WHERE id=?").run(this.now(), id)
+      return this.bindingById(id)
+    })
+  }
+
+  // ---- Runner operations: every check and write happens in one transaction, so no caller can exceed the budget ----
+
+  /** The thread's last activity: the later of its creation and its newest reply's creation; edits never reset the timer. */
+  lastActivityAt(postId: number): string {
+    const row = this.db.prepare(`SELECT p.created_at AS post_created,
+      (SELECT MAX(r.created_at) FROM replies r WHERE r.post_id=p.id) AS last_reply FROM posts p WHERE p.id=?`).get(postId)
+    if (!row) throw new ForumError(404, 'post_not_found', 'Post not found')
+    const created = String(row.post_created), reply = row.last_reply == null ? '' : String(row.last_reply)
+    return Date.parse(reply) > Date.parse(created) ? reply : created
+  }
+
+  private runnerView(binding: ForumBinding): RunnerBinding {
+    const lastActivity = this.lastActivityAt(binding.post.id)
+    return {
+      id: binding.id, state: binding.state, pause_reason: binding.pause_reason, stop_reason: binding.stop_reason,
+      idle_seconds: binding.idle_seconds, max_rounds: binding.max_rounds, epoch: binding.epoch, rounds: binding.rounds,
+      gate_judged_rounds: binding.gate_judged_rounds, pending_gate_round: binding.pending_gate_round,
+      last_activity_at: lastActivity, next_due_at: new Date(Date.parse(lastActivity) + binding.idle_seconds * 1000).toISOString(),
+      owner_login: binding.owner.login,
+      post: { id: binding.post.id, board: binding.post.board, number: binding.post.number, title: binding.post.title,
+        state: binding.post.state, path: binding.post.path },
+      actor: binding.actor, gate: binding.gate,
+    }
+  }
+
+  /** Active bindings awaiting a Gate decision, and those due for an actor action by the server's own clock. */
+  runnerBindings(): { pendingGate: RunnerBinding[]; due: RunnerBinding[] } {
+    const nowMs = Date.parse(this.now())
+    const active = this.listBindings().filter(binding => binding.state === 'active')
+    const eligible = (binding: ForumBinding): boolean => binding.pending_gate_round === null && binding.post.state === 'open'
+      && binding.rounds < binding.max_rounds
+      && nowMs - Date.parse(this.lastActivityAt(binding.post.id)) >= binding.idle_seconds * 1000
+    return {
+      pendingGate: active.filter(binding => binding.pending_gate_round !== null).map(binding => this.runnerView(binding)),
+      due: active.filter(eligible).map(binding => this.runnerView(binding)),
+    }
+  }
+
+  /**
+   * Records one actor Bot reply and its round together, re-checking eligibility at write time. An existing reply under the key
+   * is replayed only for this binding's actor Bot and current epoch; reaching the budget pauses the binding and posts the Gate
+   * Bot's owner escalation in the same transaction.
+   */
+  actorReply(bindingId: number, input: { body: string; reply_to?: number | null; idempotency_key: string }): { reply: ForumReply; created: boolean; binding: ForumBinding } {
+    return this.tx(() => {
+      const binding = this.bindingById(bindingId)
+      const post = binding.post
+      const key = text(input.idempotency_key, 'idempotency_key', 200)
+      const existing = this.db.prepare('SELECT id, author_id FROM replies WHERE post_id=? AND idempotency_key=?').get(post.id, key)
+      if (existing) {
+        if (Number(existing.author_id) !== binding.actor.user.id || !key.startsWith(`actor:${bindingId}:epoch:${binding.epoch}:round:`)) {
+          throw new ForumError(409, 'key_conflict', 'The idempotency key already belongs to another reply')
+        }
+        return { reply: this.replyById(Number(existing.id)), created: false, binding }
+      }
+      if (binding.state !== 'active') throw new ForumError(409, 'binding_inactive', 'The binding is not active')
+      if (post.state !== 'open') throw new ForumError(409, 'post_closed', 'Post is closed')
+      if (binding.pending_gate_round !== null) throw new ForumError(409, 'gate_pending', 'A Gate decision is pending for this binding')
+      if (binding.rounds >= binding.max_rounds) throw new ForumError(409, 'budget_exhausted', 'The round budget is exhausted')
+      if (Date.parse(this.now()) - Date.parse(this.lastActivityAt(post.id)) < binding.idle_seconds * 1000) {
+        throw new ForumError(409, 'not_due', 'The idle threshold has not elapsed')
+      }
+      const round = binding.rounds + 1
+      if (key !== `actor:${bindingId}:epoch:${binding.epoch}:round:${round}`) {
+        throw new ForumError(409, 'stale_actor_reply', 'The idempotency key is not for the next round of this budget')
+      }
+      const { reply } = this.insertReply(binding.actor.user.id, post.id, { body: input.body, reply_to: input.reply_to ?? null, idempotency_key: key })
+      const at = this.now()
+      if (round >= binding.max_rounds) {
+        this.db.prepare(`UPDATE thread_bindings SET rounds=?, state='paused', pause_reason='max_rounds', pending_gate_round=NULL, updated_at=? WHERE id=?`)
+          .run(round, at, bindingId)
+        this.insertReply(binding.gate.user.id, post.id, {
+          body: `@${binding.owner.login} This thread's bot binding reached its round limit (${round} of ${binding.max_rounds}) and paused. Please decide whether to end or resume it.`,
+          idempotency_key: `gate:${bindingId}:epoch:${binding.epoch}:round:${round}:max_rounds`,
+        })
+      } else {
+        this.db.prepare('UPDATE thread_bindings SET rounds=?, pending_gate_round=?, updated_at=? WHERE id=?').run(round, round, at, bindingId)
+      }
+      return { reply, created: true, binding: this.bindingById(bindingId) }
+    })
+  }
+
+  /** Records the Gate's decision for the pending round; a decision for any other round is stale and changes nothing. */
+  gateDecision(bindingId: number, input: { round: number; decision: GateDecision; reason?: string }): ForumBinding {
+    return this.tx(() => {
+      const binding = this.bindingById(bindingId)
+      const round = intIn(input.round, 'round', 1, 1_000_000)
+      const decision = input.decision
+      if (decision !== 'continue' && decision !== 'escalate' && decision !== 'error') return invalid('decision', 'must be continue, escalate, or error')
+      if (binding.state !== 'active' || binding.pending_gate_round !== round) {
+        throw new ForumError(409, 'stale_gate_decision', 'The Gate decision is not for the pending round')
+      }
+      const reason = input.reason === undefined ? '' : text(input.reason, 'reason', 500, 0)
+      const at = this.now()
+      if (decision === 'continue') {
+        this.db.prepare('UPDATE thread_bindings SET gate_judged_rounds=?, pending_gate_round=NULL, updated_at=? WHERE id=?').run(round, at, bindingId)
+        return this.bindingById(bindingId)
+      }
+      this.db.prepare("UPDATE thread_bindings SET state='paused', pause_reason=?, pending_gate_round=NULL, updated_at=? WHERE id=?")
+        .run(decision === 'escalate' ? 'gate_escalation' : 'gate_error', at, bindingId)
+      const summary = decision === 'escalate' ? 'escalated this thread\'s bot binding' : 'could not judge this thread\'s bot binding'
+      this.insertReply(binding.gate.user.id, binding.post.id, {
+        body: `@${binding.owner.login} The Gate bot ${summary}${reason ? `: ${reason}` : '.'} Please decide whether to end or resume it.`,
+        idempotency_key: `gate:${bindingId}:epoch:${binding.epoch}:round:${round}:${decision}`,
+      })
+      return this.bindingById(bindingId)
+    })
   }
 }

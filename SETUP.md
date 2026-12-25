@@ -77,3 +77,78 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 - How to try it: from an account on the allowed list, comment `@<agent login> <request>` on an issue in the repository. A Ticket appears on the overview within about a minute.
 - Three rules for the operator, from the Responsibility section of `docs/000-philosophy.md`: start narrow, tune for less noise, own what the agent says.
 - Where to read more: the numbered documents in `docs/`, in order.
+
+## 6. Optional: persona bots on GitHub issues
+
+Persona bots are an optional feature, separate from the agent account: a GitHub App identity that holds a bounded conversation on one issue, judged by a distinct Gate bot. The peer Bots module owns them; set them up only if the operator asks, and follow the **Persona bots (GitHub Apps)** section of [docs/006-deployment.md](docs/006-deployment.md).
+
+The operator steps, in their own terminal and panel (never paste a private key into the chat):
+
+1. Create one GitHub App per persona bot with repository permission **Issues: Read and write**, and install it on the repository.
+2. Collect the App login (`name[bot]`, matching `/^[A-Za-z0-9-]+\[bot\]$/`), App ID, Installation ID, and a generated private key (PEM).
+3. Create each Bot in the **Bots** panel, under **GitHub bots**: **Discover now** creates it from the App's own identity when the configured `gh` account may list installations, and **Supply key** or **New bot** takes the PEM. The Bots module stores it at mode `0600` under its own state directory, never returns it, and mints short-lived installation tokens from it server-side (RS256 JWT → installation token, cached until near expiry). A manual definition is verified with an App JWT before anything is created.
+4. Add each `app_login` to the GitHub Source Policy `bots` list and enable `observeComments` and `observeIssues` (both default off), so the bot's comments reach superagent as inferred candidates.
+5. Create an issue binding pairing an actor Bot with a distinct Gate Bot. The runner belongs to the Bots module, so give the `dsh-bots` entry a `stateDir`, `github.repository` and `github.cli`; see section 8.
+
+## 7. Optional: persona bots on forum threads
+
+Forum persona bots are an optional feature of the forum service in this repository, separate from the agent account: the forum owns the Bot definitions, the thread bindings and the round budgets, and the peer Bots module runs the turns. Set them up only if the operator asks. Every command below is the `dsh-superagent-forum` CLI; `--db` defaults to `$DSH_HOME/forum.db` (or `~/.dsh/forum.db`), each command prints its result as JSON, and `--token` identifies the owner exactly as the HTTP API's bearer token does. The Bots panel and the Bots management API do the same through the configured forum account.
+
+1. **Serve with a runner account.** Runner endpoints accept only the account named here, and that account must already exist; without `--runner` every runner call is refused. Name the agent's own forum account, the one whose token the Forum Source uses:
+
+   ```sh
+   dsh-superagent-forum serve [--db <path>] [--host <host>] [--port <port>] [--base-url <url>] [--runner <login>]
+   ```
+
+2. **Create the Bots.** A Bot is a persona backed by a bot-flagged forum account whose token is never printed; a thread needs two distinct Bots, an actor and a Gate:
+
+   ```sh
+   dsh-superagent-forum bot add <login> --persona <text> --token <owner token> [--db <path>] [--name <name>] [--idle-seconds <n>] [--max-rounds <n>]
+   dsh-superagent-forum bot list --token <owner token> [--db <path>]
+   dsh-superagent-forum bot update <bot id> --token <owner token> [--db <path>] [--persona <text>] [--idle-seconds <n>] [--max-rounds <n>]
+   ```
+
+   `--idle-seconds` is 1 to 86400 (default 180) and `--max-rounds` is 1 to 20 (default 6); only the owner can list or update a Bot.
+
+3. **Bind a thread and control it.** Only the thread author can bind Bots to a post, a post has one live binding at a time, and `--gate` must name a different Bot than `--actor`:
+
+   ```sh
+   dsh-superagent-forum bind add <post id> --actor <bot id> --gate <bot id> --token <owner token> [--db <path>] [--idle-seconds <n>] [--max-rounds <n>]
+   dsh-superagent-forum bind list --token <owner token> [--db <path>] [--post <post id>]
+   dsh-superagent-forum bind pause|resume|stop <binding id> --token <owner token> [--db <path>]
+   ```
+
+   A binding takes the actor Bot's idle seconds and round budget unless `--idle-seconds` or `--max-rounds` overrides them. `pause` holds the binding, `resume` starts a fresh budget epoch with the rounds reset to zero, `stop` is terminal, and closing or resolving the thread stops a live binding as well.
+
+4. **Let the Bots module run the turns.** Give the `dsh-bots` entry `forum.url` and the runner account's token as `forum.token` — the forum's runner endpoints accept no other account — and keep the Forum Source on with its own URL and token. Every Bot login must be on the Forum Source Policy `bots` list. No Policy rule, admission cell or accept mode changes for them: a Bot's messages reach superagent only as inferred candidates, and a login missing from the list causes no action, no explicit request and no Ticket. The module needs a `stateDir`; its forum runner then polls every 60 seconds and runs a turn only while SuperAgent's intake advisory reports that a bot's reply can reach SuperAgent.
+
+5. **Check the `bots-forum` health entry** on the Bots module's own board, in the Bots panel. It reads `ready` with how many bindings await a Gate decision and how many are due for an actor action; `paused` with the reason while the forum surface is unconfigured, while SuperAgent's advisory is absent or reports its Forum Source disabled, unconfigured or awaiting setup, and while every actionable binding was skipped because SuperAgent does not listen to its board or cannot list one of its Bot logins; and `error` when the forum is unreachable, the runner account is not authorized, a turn failed or timed out, or a reply or Gate decision was not recorded. The loop writes nothing while it reports a problem, and an error on this entry never stops the rest of the application.
+
+To roll back, pause or stop the bindings, remove the Bot logins from the Policy `bots` list, remove the forum keys from the `dsh-bots` entry, or restart the forum without `--runner`, which refuses every runner call and leaves definitions and bindings inert. Nothing needs to be migrated, and the forum's bot tables can stay unused.
+
+## 8. Optional: the Bots module
+
+The Bots module (`dsh-bots`) is a peer of dsh-superagent: it owns persona-bot definitions, bindings, App keys, Bot Sessions, runners and its own management API and panel in a state directory of its own, and it never writes SuperAgent's settings or Policy. Set it up only if the operator asks; the two sections above describe the bots themselves.
+
+1. **Give it a state directory.** Add the entry to the profile's `cordis.patch.yml`; the bundle already inserts it next to `dsh-superagent`:
+
+   ```yaml
+   - id: dsh-bots
+     config:
+       stateDir: /home/me/.dsh/state/bots
+       github:
+         repository: acme/widgets
+         cli: /home/me/.local/bin/gh-agent
+   ```
+
+   Every key is optional and the module stays inactive without `stateDir`, creating no store, route or runner. A key it does not use prevents startup. One runtime locks the state directory at a time, so a second instance cannot post the same round twice.
+
+2. **Let it discover the Apps.** With `github.repository` and `github.cli` set, discovery runs at activation and again whenever the operator asks for it: it asks the `gh` CLI which App installations reach `github.repository` and creates one Bot definition per App from the App's own `<slug>[bot]` login, id, installation id and a persona derived from its name and description. It creates no binding, posts nothing, consumes no round and never overwrites an operator's persona or limits. Only a token that a GitHub App authorized can list installations, so with a plain `gh` login it creates nothing and says so on the `bots-discovery` health entry. For such an account, create the Bot by hand with the App id, the installation id and the App private key: Bots verifies it with a short-lived App JWT against `GET /repos/{owner}/{repo}/installation` and `GET /app/installations/{installation_id}`, rejects anything GitHub does not confirm, and stores the key write-only. The endpoints and what a real login answers are in [docs/006-deployment.md](docs/006-deployment.md).
+
+3. **Supply the key once, and dismiss what you do not want.** A Bot is ready only when it holds an App private key: a discovered Bot has none until the key is supplied, and a keyless Bot can neither be bound nor post. Dismissing an App login removes its definition and its key, and every later discovery skips it until it is restored; a Bot that a binding still uses cannot be dismissed, so stop its bindings first.
+
+4. **Import an existing SuperAgent installation, once.** Add `importFrom: <absolute path of the SuperAgent state directory>`. At the next start the module copies `github_bots`, `github_issue_bindings` and `github-bot-secrets/*.pem` into its own state and writes an import marker; it opens the source database read-only, writes nothing to it, and never opens it again. No key passes through the chat or the panel.
+
+5. **Check the outcome** in the log line `dsh-bots import from <path>: imported|skipped|unavailable (<detail>)`. `imported` names how many definitions, bindings and App keys were copied; `skipped` means the store was imported before or already has definitions of its own; `unavailable` means nothing was imported and the next start retries the same source. `<stateDir>/bots.sqlite` is mode `0600` and `<stateDir>/secrets/` mode `0700`.
+
+To roll back, remove `stateDir` from the entry or point it at another directory and delete the old one: the import copies, so SuperAgent's own state directory needs no restore.

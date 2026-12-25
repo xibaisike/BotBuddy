@@ -10,3 +10,11 @@
 # Feishu is optional: uncomment to enable its Source, then set the bot's lark-cli on the Feishu Source.
 # - id: dsh-superagent-feishu
 #   disabled: false
+# The peer Bots module is optional: it stays inactive until it has a state directory.
+# - id: dsh-bots
+#   config:
+#     stateDir: <absolute path, for example /home/me/.dsh/state/bots>
+#     github:
+#       repository: <owner/name>
+#       cli: <absolute path of the gh wrapper>
+#     importFrom: <absolute path of a SuperAgent state directory to import bots from, once>

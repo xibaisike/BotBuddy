@@ -1,8 +1,8 @@
-/** Trigger-scoped forum context reader returning a post and its replies as model-facing messages with pagination. */
+/** Trigger-scoped forum context reader returning a post and its replies as model-facing messages with pagination, and the bounded thread snapshot a persona-bot turn reads. */
 import type { Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { ForumRequestError, forumBase, forumRequest, PostResponseSchema, RepliesPageSchema, ReplyResponseSchema,
-  type ForumConnection, type ForumPost, type ForumReply } from './forum-api.ts'
+  type ForumCallOptions, type ForumConnection, type ForumPost, type ForumReply } from './forum-api.ts'
 import { forumPostUrl, forumReplyUrl, parseForumThread } from './forum-trigger.ts'
 import type { ContextMessage, ContextPart, ThreadContext } from './kind.ts'
 
@@ -69,4 +69,36 @@ export const forumThreadContext: ThreadContext<ForumConnection> = {
     const body = { status: 'thread', page, per_page: PAGE_SIZE, total: listed.total, messages }
     return { messages, ...next ? { next } : {}, body }
   },
+}
+
+/** A thread's open state and bounded conversation, read on the runner account for a persona-bot turn. */
+export interface ForumThreadSnapshot { open: boolean; lastActivityAt: string; messages: ContextMessage[]; truncated?: number }
+
+const SNAPSHOT_PAGE = 100, SNAPSHOT_PAGES = 5
+
+/**
+ * Reads a thread's state and its newest replies, root post first, for a persona-bot turn. Long threads are bounded to the
+ * newest `SNAPSHOT_PAGES` pages and `truncated` counts the older replies left out; the post record carries the state, which
+ * the reply pages do not.
+ */
+export async function forumThreadSnapshot(config: ForumConnection, board: string, number: number,
+  options: ForumCallOptions = {}): Promise<ForumThreadSnapshot> {
+  const path = `/api/boards/${encodeURIComponent(board)}/posts/${number}`
+  const baseUrl = forumBase(config)
+  const post = (await forumRequest(config, 'GET', path, PostResponseSchema, options)).post
+  const newest: ForumReply[] = []
+  let total = 0
+  for (let page = 1; page <= SNAPSHOT_PAGES; page++) {
+    const listed = await forumRequest(config, 'GET', `${path}/replies?sort=created&direction=desc&per_page=${SNAPSHOT_PAGE}&page=${page}`,
+      RepliesPageSchema, options)
+    newest.push(...listed.items)
+    total = listed.total
+    if (newest.length >= listed.total || listed.items.length < SNAPSHOT_PAGE) break
+  }
+  const replies = newest.reverse()
+  const times = [post.created_at, ...replies.map(reply => reply.created_at)].sort()
+  const truncated = Math.max(0, total - replies.length)
+  return { open: post.state === 'open', lastActivityAt: times[times.length - 1] ?? post.created_at,
+    messages: [postMessage(post, baseUrl), ...replies.map(reply => replyMessage(reply, post, baseUrl))],
+    ...truncated ? { truncated } : {} }
 }

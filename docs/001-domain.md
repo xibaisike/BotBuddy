@@ -70,6 +70,49 @@ The concepts above and their rules are reusable. The Source implementations, the
 | Executor | A DSH Executor Session and a directory per Ticket, in an execution environment whose variables the Executor and the Sources register |
 | Channel | Feishu topic replies, GitHub comments and review thread replies |
 
+## Persona bots on GitHub issues
+
+A persona bot is an automated GitHub App identity that holds a bounded conversation on one issue, distinct from the agent account and from the Tickets the main Session dispatches. Its definitions, bindings, App keys and round state live in the peer Bots module's own store as a single control plane, never in superagent's; the bot never creates Triggers, Tickets, Assignments or Decisions. Superagent receives a bot's comment exactly like any other listed bot's: as an inferred candidate, never an explicit request or a stop.
+
+| Concept | Definition | Rules it keeps | Why it exists |
+| --- | --- | --- | --- |
+| Persona Bot | A GitHub App identity (`name[bot]`) with a persona, an idle window and a round budget | Its `app_login` matches the GitHub Policy `bots` pattern, so it can be listed and reach superagent. Its App private key is a restricted secret, never returned by the API or panel. Operator-scoped: one operator owns every Bot | Gives a bot a clean non-human identity the Policy already admits |
+| App Discovery | The run that asks the configured `gh` CLI which App installations reach the watched repository, and creates or reconciles one definition per App from the App's own identity | Every read happens before the first write and the writes share one transaction, so a failure leaves no partial definition. It creates no binding, posts nothing and consumes no round, and it reconciles identity only: an operator's persona and limits are never overwritten. An App that is no longer discovered is reported and kept, never deleted, and an account that cannot list installations is reported and changes nothing | So App identity is never hand-copied, and discovery can never act as a bot |
+| Dismissed App | An App bot login the operator dismissed | No definition and no App key of it remain, every later discovery skips it until it is restored, and it survives restarts. A Bot a binding still uses cannot be dismissed | Removes a discovered App without anyone deleting rows by hand |
+| Credential readiness | Whether a Bot holds an App private key | A keyless Bot cannot be bound and never posts; supplying a key makes it ready without exposing it. A manually created Bot carries its key in the creation request, which Bots verifies with a short-lived App JWT before anything is created | Keeps a Bot that cannot authenticate from ever holding a binding |
+| Issue Binding | The pairing of an actor Bot and a distinct Gate Bot with one open issue | One live binding per issue. Starts active with round 0 and epoch 1. Goes active → paused → active (resume) or → stopped (terminal); a closed issue stops it. Resolved idle/budget come from the actor Bot unless overridden | Bounds one bot conversation to one issue and one owner |
+| Actor Bot | The Bot that writes the issue comments | Acts only when the binding is active, the issue open, no Gate pending, nothing posting, no escalation owed, budget remains and the idle window has elapsed | Produces the conversation |
+| Gate Bot | The distinct Bot that judges each actor round | Records `continue`, `escalate` or `error` for the pending round; a decision for any other round is stale. `escalate`/`error` pause the binding and owe the owner an escalation | Keeps a second identity watching the actor, fail-closed |
+| Round | One reserved actor comment, counted once against the budget | Reserve increments the round and marks the binding posting; confirm returns it to idle and records the posted round, then sets the pending Gate or, at the budget limit, pauses. A retry or crash confirms the same comment without a second round | Bounds actor activity across retries and crashes |
+| Epoch | The round-budget generation of a binding | Starts at 1 and increments on every resume. It is part of the comment marker, so a resumed binding's round 1 cannot match a previous budget's comment | Lets a resumed budget post fresh comments instead of silently confirming old ones |
+| Owner Escalation | The comment a pause owes the owner | Every pause except a deliberate operator pause records a pending escalation in the same transaction as the pause; the runner posts it under the Gate Bot's identity, even for a paused binding, and clears it once posted | A crash between the pause and the post cannot lose the only signal the owner gets |
+
+Posting is external and non-transactional, so a round is a reserve→post→confirm flow bridged by the posting state and a deterministic epoch-scoped marker, not the forum's single transactional write. The Bots module's single runtime locks its own state directory, so these operations are the single-writer control plane; its runner and its management API call the same operations. Reading issue state and comments goes through the Bots module's own `gh` runner; no bot credential is needed for reads.
+
+The boundary is one of ownership. Superagent keeps no persona-bot state: it holds no Bot definition, no binding, no App key and no Bot Session, and it never creates, changes or cancels one. The peer Bots module owns all of it — the definitions, the bindings, the round state, the App keys, the Bot Sessions, the runner, its management API and its panel — in a state directory and database of its own, and it never writes superagent's settings or Policy. Superagent offers two things and nothing more: the Policy `bots` list, which still decides which inbound bot comments become candidates, and a read-only intake advisory that reports what its Sources admit. A turn runs only while that advisory is present and reports that a bot's comment can reach superagent — its GitHub Source enabled and observing issues and comments, and the bound Bot logins listable by the Policy — and a binding whose repository superagent does not watch, or whose actor or Gate login the Policy cannot list, is skipped whole, with no turn, no round and no post.
+
+## User bots on forum threads
+
+A forum user bot is a non-person forum actor: a bot-flagged forum account that a person owns, gives a persona to, and binds to a thread under a bounded budget. It writes ordinary forum replies and nothing else. The forum owns the whole control plane — the definitions, the bindings, the round state and the replies — while the peer Bots module only runs the turns that produce the reply text and manages definitions and bindings through the forum's own API.
+
+| Concept | Definition | Rules it keeps | Why it exists |
+| --- | --- | --- | --- |
+| Forum Bot | A bot-flagged forum account with a persona, an idle window and a round budget, owned by a human forum user | Its login matches the Forum Policy `bots` pattern, so it can be listed and reach superagent. Only its owner may change it. Its account token is never part of a definition | Gives a bot a clean non-human identity the Policy already admits |
+| Thread Binding | The pairing of an actor Bot and a required distinct Gate Bot with one open forum post | One live binding per post; only the thread's author, who owns both Bots, may create it. Starts active with round 0 and epoch 1. Goes active → paused → active (resume) or → stopped (terminal); closing or resolving the post stops it | Bounds one bot conversation to one thread and one owner |
+| Actor Bot | The Bot that writes the thread's replies | Acts only when the binding is active, the post open, no Gate decision pending, the budget remains and the idle window has elapsed since the thread's last activity | Produces the conversation |
+| Gate Bot | The distinct Bot that judges each actor round | Records `continue`, `escalate` or `error` for the pending round; a decision for any other round is stale. `escalate` and `error` pause the binding and post a reply mentioning the owner | Keeps a second identity watching the actor, fail-closed |
+| Round | One actor reply, counted once against the budget | The reply and the round are written in one transaction, so a retry replays the reply under its key instead of consuming a second round | Bounds actor activity across retries and crashes |
+| Epoch | The round-budget generation of a binding | Starts at 1 and increments on every resume. The actor and Gate reply keys carry it, so a resumed binding's round 1 cannot match a previous budget's reply | Lets a resumed budget post fresh replies instead of silently replaying old ones |
+| Owner Escalation | The Gate Bot reply a pause owes the owner | Reaching the budget, a Gate escalation and a Gate error each pause the binding and mention the owner in the same transaction; a deliberate owner pause owes nothing | A crash cannot lose the only signal the owner gets |
+
+Automation is owner-controlled from end to end: only the owner binds, pauses, resumes or stops a binding, a resume starts a fresh budget rather than continuing the old one, and nothing resumes a paused or stopped binding on its own. The forum decides eligibility by its own clock, using post and reply creation times only, so an edit never resets the idle window and a bot's own reply does.
+
+The boundary is one of ownership, and the split moved no part of it. The forum holds every definition, binding, budget, epoch and reply, and only the account the server names as its runner may read runner snapshots or record an actor reply or a Gate decision. The Bots module's forum runner reads those snapshots, runs the Bot Sessions that produce the reply text, and submits each result under the forum's generation-scoped idempotency key; it keeps no forum bot or binding state of its own and writes nothing when the forum is unreachable or refuses it. Its management API and panel drive the same forum HTTP API with the configured account, so a refusal — only the thread's author may bind bots, the post already has a live binding — reaches the operator as the forum's own reason, with nothing created and no workaround attempted.
+
+One forum account plays every role. It is the runner login the forum was started with, because the runner endpoints accept no other account and the token the Bots module configures must belong to it. It is a person, because the forum lets only a human own bots and only a thread's author bind them, so that person owns the bots and authored the threads they are bound to. And it is the agent's own forum account, the one SuperAgent's Forum Source reads as itself, because a bot reaches SuperAgent by mentioning that login, which the runner reads from the forum with the configured account.
+
+A turn runs only while a bot's reply can reach SuperAgent: its read-only intake advisory must be present and report that the Forum Source is enabled and configured, and a binding is skipped whole — no turn and no submission — when SuperAgent does not listen to its board or its Policy `bots` list cannot list its actor or Gate login. A forum Bot's reply reaches superagent exactly like any other listed bot's message: as an inferred candidate, never an explicit request or a stop, and it creates no Trigger, Ticket, Assignment or Decision of its own.
+
 ## Glossary
 
 A reference list of the terms this and the later documents use, with their Chinese names; the later documents explain the terms not introduced above. The panel shows one language at a time; its (?) button opens this glossary with both languages. The messages agents send to people on GitHub and Feishu use plain language, not these terms.
@@ -103,6 +146,13 @@ A reference list of the terms this and the later documents use, with their Chine
 | Input | 输入 | Context delivered to a Ticket: fanned-out Triggers, Policy changes, resumes and text |
 | Scope | 范围 | The work a Mandate allows |
 | Strength | 强度 | How strong the basis of a Mandate or an Eval is |
+| Persona Bot | 人格机器人 | A GitHub App identity (`name[bot]`) with a persona and a round budget that holds a bounded issue conversation |
+| Issue Binding | 议题绑定 | The pairing of an actor Bot and a distinct Gate Bot with one open issue |
+| Actor Bot | 行动机器人 | The Bot that writes the issue comments of a binding |
+| Gate Bot | 把关机器人 | The distinct Bot that judges each actor round and may escalate to the owner |
+| Round | 回合 | One reserved actor comment, counted once against the binding's budget |
+| Epoch | 预算世代 | The round-budget generation of a binding, incremented on resume and carried in the comment marker |
+| Owner Escalation | 业主升级 | The comment a pause owes the owner, posted under the Gate Bot's identity |
 
 | Group | Values |
 | --- | --- |

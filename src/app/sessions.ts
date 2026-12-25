@@ -89,6 +89,7 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
  * Feeds session events into `RetryHealth` to report model budget waits on the `models` `HealthEntry`, and durably records which prompt revisions each session has worked under in `Store` (`KV.sessions.prompts`) to authorize prompt version reads.
+ * A Session it does not own — one another plugin creates and manages — is left exactly as it is.
  */
 export class Sessions {
   private readonly agentDelivery: AgentDelivery
@@ -103,6 +104,12 @@ export class Sessions {
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
+  }
+  /** Whether dsh-superagent owns the Session `sessionId`: its main Session or a Ticket's worker Session. A Session it does not own is never decorated, re-preset or cancelled by it. */
+  owns(sessionId: string): boolean {
+    if (sessionId === this.host.masterId) return true
+    const ticketId = ticketOfSession(sessionId)
+    return ticketId !== undefined && this.host.store.tickets.get(ticketId) !== undefined
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
@@ -123,9 +130,9 @@ export class Sessions {
     // its first turn DSH refuses any selection, which leaves it as it is.
     ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
-        const ticketId = ticketOfSession(sessionId), agent = ctx.agents.get(sessionId as SessionId)
-        const ours = sessionId === this.host.masterId ? ROUTER_PRESET : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET : undefined
-        if (!ours || preset === ours || !agent) return
+        if (!this.owns(sessionId)) return
+        const agent = ctx.agents.get(sessionId as SessionId), ours = sessionId === this.host.masterId ? ROUTER_PRESET : WORKER_PRESET
+        if (preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
       })
@@ -234,7 +241,13 @@ export class Sessions {
     const host = this.host
     const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
-    if (!master && !ticket) { this.limitSubagent(agent); return }
+    if (!master && !ticket) {
+      // A Session dsh-superagent does not own — one another plugin creates and manages — is left
+      // exactly as it is: no prompt section, no tool, no limit and no preset.
+      const ancestor = this.workerAncestor(agent)
+      if (ancestor !== undefined) this.limitSubagent(agent, ancestor)
+      return
+    }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -296,18 +309,22 @@ export class Sessions {
     })]
   }
   /**
-   * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
-   * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is left as
-   * it is.
+   * The Ticket whose worker Session `agent` descends from as a subagent, or undefined when it descends from none that
+   * dsh-superagent owns. It walks up the subagents' parents to the worker, which are loaded while their subagents run.
    */
-  private limitSubagent(agent: Agent): void {
+  private workerAncestor(agent: Agent): string | undefined {
     let parent = agent.session.header.parentSession
-    // Up the subagents' parents to the worker, which are loaded while their subagents run.
     for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
       parent = this.ctx.agents.get(parent)?.session.header.parentSession
     }
     const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
-    if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
+    return ticketId !== undefined && this.host.store.tickets.get(ticketId) ? ticketId : undefined
+  }
+  /**
+   * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
+   * permissions, gets the same work tools as the worker, and none once the worker's ticket ended.
+   */
+  private limitSubagent(agent: Agent, ticketId: string): void {
     this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */

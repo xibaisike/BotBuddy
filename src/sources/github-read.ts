@@ -175,3 +175,25 @@ export const githubThreadContext: ThreadContext<unknown> = {
     return { messages: body.messages, next: body.next_resource ?? undefined, body }
   },
 }
+
+/** An issue's open state, last activity and conversation, read on the agent account for a persona-bot turn. */
+export interface GithubIssueSnapshot { open: boolean; lastActivityAt: string; messages: ContextMessage[] }
+/** The repository-scoped GitHub reads an issue snapshot needs; `Commands` satisfies it, and so does the Bots module's own `gh` runner. */
+export interface GithubIssueReader {
+  api<T>(schema: z.ZodType<T>, path: string, ...flags: string[]): Promise<T>
+  pages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]>
+}
+/**
+ * Reads an issue's state and full conversation through a repository-scoped reader (no bot credential). Last activity is the
+ * newest of the issue's and its comments' creation times; no read path exposes `updated_at`, so edits cannot reset the idle
+ * timer. Issue `state` comes from the issue record itself, which `githubThreadContext` does not expose, so close detection
+ * reads it here.
+ */
+export async function githubIssueSnapshot(commands: GithubIssueReader, number: number): Promise<GithubIssueSnapshot> {
+  const issue = await commands.api(IssueSchema, `issues/${number}`)
+  const comments = await commands.pages(CommentSchema, `issues/${number}/comments?per_page=100`)
+  const messages = [githubMessage(issue, `${issue.title}\n\n${issue.body ?? ''}`, issue.html_url),
+    ...comments.map(comment => githubMessage(comment, comment.body ?? '', comment.html_url ?? String(comment.id)))]
+  const times = [issue.created_at, ...comments.map(comment => comment.created_at ?? '')].filter(Boolean).sort()
+  return { open: issue.state === 'open', lastActivityAt: times[times.length - 1] ?? issue.created_at, messages }
+}

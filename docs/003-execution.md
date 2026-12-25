@@ -80,6 +80,25 @@ Workers reach GitHub through the agent account's `gh` and Feishu through the bot
 
 These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
 
+## Persona Bot Sessions
+
+A persona Bot (see [001 Domain model](001-domain.md)) runs in its own Bot Session, distinct from the main Session and from worker Sessions. Each binding — a forum thread binding or a GitHub issue binding — has two: an actor named `bot-<binding id>-actor` and a Gate named `bot-<binding id>-gate`. Bot Sessions belong to the peer Bots module, which creates and decorates them through `BotSessions` (`src/bots/sessions.ts`); dsh-superagent owns only its main Session and its Tickets' worker Sessions, so it never decorates, limits, re-presets or cancels a Bot Session. Bot Sessions stay outside the Ticket flow on purpose: they create no Tickets, Assignments or Decisions, and their ids never match a worker's `worker-<ticket id>`, so the Executor and the worker ticket-session helpers ignore them.
+
+Bot Sessions run under the `dsh-superagent-bot` preset (order 92), which the bundle declares as the Bots module's preset and which carries only minimal session infrastructure: `time-context` and compaction. It has no shell, filesystem, search, jobs, web, skill, todo, question, presenting, plan-mode or subagent tools, and no persona or agent-instructions section. A bot therefore cannot run code, reach the repository, or read the production filesystem.
+
+A bot's only tools are the structured tools its decoration registers, restricted to an allowlist per role:
+
+| Role | Allowed tools |
+| --- | --- |
+| Actor | `bot_action`, `bot_read`, `bot_list` |
+| Gate | `bot_gate_decision`, `bot_read`, `bot_list` |
+
+`bot_action` submits the round's reply and an optional material document; `bot_gate_decision` submits `continue`, `escalate` or `error` with a reason. These tools only capture a validated result for the runner — they post nothing themselves. `bot_read` and `bot_list` read prior material from the binding workspace.
+
+Each binding has an isolated workspace — `<botsStateDir>/workspaces/<binding id>`, under the Bots module's own state directory — shared by its actor and Gate and created before the first turn. A binding id that is not a plain name never becomes a directory name. Actor material is written as Markdown at `materials/round-<N>.md` (a collision-safe variant if that path exists), and the posted reply names that workspace-relative path. Writes are confined to the workspace: a path that escapes it is rejected, and a material filename is reduced to its base name. Files from different bindings never overwrite each other.
+
+Each turn delivers a per-turn prompt carrying the bot's persona, the thread and its replies (or the issue and its comments), the round budget and epoch, the owner and superagent logins, and the workspace paths. The runner delivers it as a steer and waits for the structured tool's result; a turn that ends without one produces no action, and a cancelled turn posts nothing.
+
 ## Merging
 
 Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.

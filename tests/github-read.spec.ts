@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import { Commands } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
-import { readGithub, pullChecks } from '../src/sources/github-read.ts'
+import { readGithub, pullChecks, githubIssueSnapshot } from '../src/sources/github-read.ts'
 
 const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
 afterEach(() => vi.restoreAllMocks())
@@ -65,4 +66,44 @@ it('reads an Issue or PR as its author, time, title, state, description and a PR
     head: { ref: 'agent/fix', sha: 'abc', repo: {} }, base: { ref: 'main' }, labels: [{ name: 'ui', color: 'fff' }], node_id: 'x', _links: {} })
   expect(await readGithub(commands, 'github/pulls/9')).toEqual({ number: 9, title: 'Fix the margin', state: 'open', draft: true, head: 'agent/fix',
     base: 'main', labels: ['ui'], id: '9', from: 'carol', at: '2026-09-09T00:00:00Z', text: 'Details', url: 'https://github.com/acme/widgets/pull/9' })
+})
+
+const issueRecord = (state: string) => ({ number: 7, id: 1, title: 'Fix the margin', state, body: 'Details',
+  user: { login: 'carol', type: 'User' }, created_at: '2026-09-09T00:00:00Z', html_url: 'https://github.com/acme/widgets/issues/7', node_id: 'x', _links: {} })
+const issueComment = (id: number, login: string, at: string) => ({ id, body: `comment ${id}`, user: { login, type: login.endsWith('[bot]') ? 'Bot' : 'User' },
+  created_at: at, updated_at: '2026-09-09T09:00:00Z', html_url: `https://github.com/acme/widgets/issues/7#issuecomment-${id}` })
+const snapshotApi = (state: string, comments: ReturnType<typeof issueComment>[]) => vi.spyOn(commands, 'gh').mockImplementation(async args => {
+  const path = String(args[1])
+  return path.includes('/comments') ? [comments] : issueRecord(state)
+})
+
+it('reads an issue snapshot whose last activity is the newest of the issue and its comments, ignoring edit times', async () => {
+  snapshotApi('open', [issueComment(1, 'carol', '2026-09-09T00:00:01Z'), issueComment(2, 'persona[bot]', '2026-09-09T00:00:05Z')])
+  const snapshot = await githubIssueSnapshot(commands, 7)
+  expect(snapshot.open).toBe(true)
+  expect(snapshot.lastActivityAt).toBe('2026-09-09T00:00:05Z')
+  expect(snapshot.messages.map(message => message.from)).toEqual(['carol', 'carol', 'persona[bot]'])
+  expect(snapshot.messages[2]!.bot).toBe(true)
+})
+
+it('falls back to the issue creation time when there are no comments', async () => {
+  snapshotApi('open', [])
+  const snapshot = await githubIssueSnapshot(commands, 7)
+  expect(snapshot.lastActivityAt).toBe('2026-09-09T00:00:00Z')
+  expect(snapshot.messages).toHaveLength(1)
+})
+
+it('detects a closed issue from its state', async () => {
+  snapshotApi('closed', [issueComment(1, 'carol', '2026-09-09T00:00:01Z')])
+  expect((await githubIssueSnapshot(commands, 7)).open).toBe(false)
+})
+
+it('reads a snapshot through any repository-scoped reader, not only the agent command runner', async () => {
+  const reader = {
+    api: async <T>(schema: z.ZodType<T>, path: string) => schema.parse(path === 'issues/7' ? issueRecord('closed') : []),
+    pages: async <T>(item: z.ZodType<T>) => [issueComment(1, 'carol', '2026-09-09T00:00:01Z')].map(value => item.parse(value)),
+  }
+  const snapshot = await githubIssueSnapshot(reader, 7)
+  expect(snapshot.open).toBe(false)
+  expect(snapshot.lastActivityAt).toBe('2026-09-09T00:00:01Z')
 })

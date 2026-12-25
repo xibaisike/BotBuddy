@@ -16,6 +16,10 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./bots": {
+      "types": "./lib/bots.d.ts",
+      "default": "./lib/bots.js"
+    },
     "./client": "./lib/client.js",
     "./github-watch": "./lib/github-watch.js",
     "./feishu-watch": "./lib/feishu-watch.js",

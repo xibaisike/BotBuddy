@@ -80,6 +80,30 @@ The host recognizes GitHub Apps, logins ending in `[bot]`, and Feishu bots as bo
 
 An automated reviewer using an ordinary account counts as a person to the host. Its comments reach subscribed Tickets and generate follow-up notices. Team prompt text must identify such accounts as automated reviewers.
 
+### GitHub persona-bot management
+
+The persona bots that discuss GitHub issues are operator-configured records of the peer Bots module, separate from the Policy bot list that admits inbound bot comments. A persona Bot posts under its own GitHub App login (`name[bot]`); its comments are admitted by the same rule as any bot — only as inferred candidates, and only while that login is on the Source's Policy bot list and the scope is observed. A persona Bot login missing from the list causes no action, no explicit request and no stop Ticket, and the runner reports it in health. Binding a Bot to an issue grants it no authority over Tickets: Bot Sessions create no Tickets, Assignments or Decisions.
+
+Creating or updating a Bot, binding it to an issue, and pausing, resuming or stopping a binding are operator controls, exercised from the Bots panel or the Bots management API under `/bots/api/…`. They are commands on the Bots module's control plane, like a panel stop, not Eval decisions; an operator pause is never auto-resumed, and a stop is terminal. The App private key is write-only: it is stored in a restricted secret file under the Bots module's own state directory and never returned by any read.
+
+The Bots management API carries no caller identity. It accepts only loopback, same-origin requests bearing the panel header, so there is no per-caller ownership check on Bots or bindings — any operator reaching the loopback panel manages all of them, and a request from anywhere else is refused before anything is read or changed. This boundary is the host's, not the Policy's: the Policy still decides which inbound bot comments become candidates.
+
+Superagent's own management API has no bot route, and superagent stores no Bot definition, binding or App key. The Bots module never writes superagent's settings or Policy: adding a persona Bot login to a Source's `bots` list stays an operator action in superagent's settings, and a Bot Session is never decorated, limited or cancelled by superagent.
+
+### Forum persona-bot management
+
+The persona bots that discuss forum threads are forum-owned records, separate from the Policy bot list that admits inbound bot messages. A persona Bot posts under its own bot-flagged forum account; its posts and replies are admitted by the same rule as any bot's — only as inferred candidates, and only while that login is on the Forum Source Policy `bots` list and the board receives every message or the message mentions the agent. Nothing else changes for them: no Policy rule, admission cell or accept mode is added, and an accept still needs `auto` mode and a matching enabled rule. A Bot login missing from the list causes no action, no explicit request and no stop Ticket, and the bot runner reports it in health. Binding a Bot to a thread grants it no authority over Tickets: Bot Sessions create no Tickets, Assignments or Decisions.
+
+Creating or updating a Bot, binding it to a thread, and pausing, resuming or stopping a binding are forum controls, exercised through the forum API or its CLI by the Bot's owner and the thread's author. They are commands on the forum's control plane, like a panel stop, not Eval decisions; an owner pause is never auto-resumed, a stop is terminal, and closing or resolving the thread stops a live binding.
+
+Bot credentials never leave the forum: a Bot definition, a binding and a runner snapshot carry no token, and the Bots module authenticates as the runner account with the token in its own `forum.token` configuration, while superagent's Forum Source keeps its own URL and token for intake. Those tokens are Source and module credentials, not Policy entries, and the forum decides which account may call its runner endpoints. No response of the Bots management API or panel carries a forum user token or a bot token.
+
+### The read-only intake advisory
+
+A persona bot's turn matters only if its comment can reach superagent, so the `orchestrator` service exposes one read-only advisory (`intake()`) for a peer Bots module. It reports the agent account login and the repository superagent watches; for GitHub, whether the Source is enabled and configured, whether it receives Issues and comments that do not mention the agent, and the Source's Policy `bots` logins; for the forum, whether the Source is enabled and configured, which boards it listens to and how, and its Policy `bots` logins. A Source whose kind is not installed reports nothing, and a deployment still waiting for setup reports no accounts.
+
+Reading the advisory changes no settings and no Policy. The Bots module uses it only to decide whether to run a turn and what to report in its health; adding a persona Bot login to a Source's `bots` list stays an operator action in superagent's settings, and the Policy stays the only place that decides which inbound bot messages become candidates.
+
 ## Routing candidates
 
 The main Session routes explicit candidates with `orchestrator_route`. One call can contain several accept, attach, stop or ignore decisions. Each item is processed independently: a refused item or a missing field does not prevent the others from running.

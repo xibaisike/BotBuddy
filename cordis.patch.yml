@@ -4,6 +4,10 @@
 - insert:
     - id: dsh-superagent
       name: dsh-superagent
+    # The peer Bots module (src/bots/index.ts). Every configuration field is optional, so it starts inactive until a profile
+    # gives this entry a stateDir; it then owns its own state, secrets, sessions, runners, management API and panel entry.
+    - id: dsh-bots
+      name: dsh-superagent/bots
     - id: dsh-superagent-github
       name: dsh-superagent/github-watch
     # Optional Feishu Source; requires configuring a bot CLI after enabling.
@@ -178,6 +182,38 @@
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+    # The agent preset of every persona Bot Session (BOT_PRESET in src/bots/sessions.ts), owned by the peer Bots module and
+    # shared by its GitHub and forum runners. Only minimal session infrastructure: time-context and compaction. No shell,
+    # filesystem, jobs, web, skills, todo, question or subagent tools — a bot's only tools are the structured
+    # action/decision tools and workspace-scoped reads its decoration registers, so it cannot run code, reach the repository,
+    # or write outside its binding workspace.
+    - id: dsh-superagent-bot-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-superagent-bot
+        name: dsh-superagent 人格机器人
+        description: dsh-superagent 的人格机器人 Session 专用，不供手动选择。只含时间上下文与压缩，工具仅限结构化动作/裁决与工作区读取。
+        order: 92
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
           - id: compaction
             name: cordis:group
             group: true

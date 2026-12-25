@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import type { EffectKind } from '../src/app/effects.ts'
+import { en as botsEn, zh as botsZh, type DshBotsKey } from '../src/client/bots-locales.ts'
 import { en, zh, type DshSuperagentKey } from '../src/client/locales.ts'
 import { reasonLabel, type T } from '../src/client/text.ts'
 import { REASONS, USER_ERRORS } from '../src/core/index.ts'
@@ -10,6 +11,12 @@ it('names the same placeholders in both languages', () => {
   const keys = Object.keys(zh) as DshSuperagentKey[]
   expect(keys.filter(key => placeholders(zh[key]).join() !== placeholders(en[key]).join())).toEqual([])
   expect(keys.filter(key => !zh[key] || !en[key])).toEqual([])
+})
+
+it('names the same placeholders in both languages of the Bots panel\'s own namespace', () => {
+  const keys = Object.keys(botsZh) as DshBotsKey[]
+  expect(keys.filter(key => placeholders(botsZh[key]).join() !== placeholders(botsEn[key]).join())).toEqual([])
+  expect(keys.filter(key => !botsZh[key] || !botsEn[key])).toEqual([])
 })
 
 it('words a reason by its code with its values, each of a batch, and words a person or an assessor wrote as written', () => {

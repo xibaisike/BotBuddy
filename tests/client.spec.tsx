@@ -51,12 +51,20 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 it('registers a localized main panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
   const { entries, dictionaries, main, nav } = fixture([])
-  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist', 'plugins.row.config'])
+  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist', 'plugins.row.config', 'main', 'sidebar.panellist'])
   expect(entries[2]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
-  expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
+  expect(Object.keys(dictionaries)).toEqual(['dshSuperagent', 'dshBots'])
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
   expect(nav.options).toMatchObject({ id: 'dsh-superagent', order: 10, locale: 'dshSuperagent' })
   expect(nav.options.label?.()).toBe('Superagent')
+})
+
+it('registers the Bots module\'s own panel, sidebar entry and locale namespace beside SuperAgent\'s', () => {
+  const { entries } = fixture([])
+  const bots = entries.filter(entry => entry.options.locale === 'dshBots')
+  expect(bots.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist'])
+  expect(bots[0]!.options).toMatchObject({ key: 'dsh-bots', locale: 'dshBots' })
+  expect(bots[1]!.options).toMatchObject({ id: 'dsh-bots', order: 11, locale: 'dshBots' })
 })
 
 it('opens a listed Session through the workspace from the main panel', async () => {
